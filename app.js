@@ -853,6 +853,13 @@ const SettingsSchema = new mongoose.Schema({
             attendanceOfficers: { type: [{ _id: false, id: String, name: String }], default: [] },
             violationsOfficers: { type: [{ _id: false, id: String, name: String }], default: [] },
         },
+        media: {
+            commanderId: { type: String, default: null }, commanderName: { type: String, default: null },
+            deputyId: { type: String, default: null }, deputyName: { type: String, default: null },
+            personnelOfficerId: { type: String, default: null }, personnelOfficerName: { type: String, default: null },
+            attendanceOfficers: { type: [{ _id: false, id: String, name: String }], default: [] },
+            violationsOfficers: { type: [{ _id: false, id: String, name: String }], default: [] },
+        },
     },
     mpLeadership: {
         commanderId: { type: String, default: null }, commanderName: { type: String, default: null },
@@ -869,6 +876,14 @@ const SettingsSchema = new mongoose.Schema({
     notesChannelId: String,
     warningPenalties: { type: Array, default: [] },
     leaveBalanceDefault: { type: Number, default: 10 },
+    leaveRenewAmount: { type: Number, default: 10 },
+    leaveAutoRenew: {
+        enabled: { type: Boolean, default: false },
+        unit: { type: String, default: "months" },
+        every: { type: Number, default: 1 },
+        nextAt: { type: Date, default: null },
+        lastAt: { type: Date, default: null },
+    },
     lockSavedLogin: { type: Boolean, default: false },
     officersLocked: { type: Boolean, default: false },
     officerTrainers: { type: [String], default: [] },
@@ -1018,33 +1033,44 @@ async function sweepExpiredLeaves() {
 setInterval(() => { sweepExpiredLeaves().catch(() => {}); }, 5 * 60 * 1000);
 setTimeout(() => { sweepExpiredLeaves().catch(() => {}); }, 20000);
 
-// ── تجديد رصيد الإجازات شهرياً: أول كل شهر الساعة 12 بالليل بتوقيت مكة المكرمة (Asia/Riyadh) ──
-// يرجّع رصيد الكل للرصيد الافتراضي (settings.leaveBalanceDefault = 10 يوم). يتسجّل الشهر في الجدول عشان ما يتكرر.
-const LeaveRenewRun = mongoose.model("LeaveRenewRun", new mongoose.Schema({
-    monthKey: { type: String, unique: true }, at: { type: Date, default: Date.now },
-    seeded: { type: Boolean, default: false }, count: { type: Number, default: 0 }, balance: { type: Number, default: 0 },
-}));
-function makkahMonthKey() {
-    const p = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Riyadh", year: "numeric", month: "2-digit" }).formatToParts(new Date());
-    return (p.find(x => x.type === "year") || {}).value + "-" + (p.find(x => x.type === "month") || {}).value;
+// ── نظام تجديد رصيد الإجازات (يدوي + تلقائي) ──
+// التجديد = زيادة على الرصيد الحالي مهما كان (رصيده 5 + 10 = 15) وليس تصفير.
+// المقدار settings.leaveRenewAmount (الافتراضي 10). التلقائي كل X يوم أو X شهر حسب settings.leaveAutoRenew.
+function leaveRenewAmountOf(settings) {
+    const a = parseInt(settings && settings.leaveRenewAmount, 10);
+    if (Number.isFinite(a) && a > 0) return a;
+    const d = parseInt(settings && settings.leaveBalanceDefault, 10);
+    return Number.isFinite(d) && d > 0 ? d : CONFIG.DEFAULT_LEAVE_BALANCE;
 }
-async function renewLeaveBalancesTick() {
-    const monthKey = makkahMonthKey();
-    if (await LeaveRenewRun.exists({ monthKey })) return;
-    // أول تشغيل للنظام: نسجّل الشهر الحالي بدون تجديد (عشان ما يتصفّر الرصيد في نص الشهر) — أول تجديد فعلي مع بداية الشهر الجاي
-    const first = !(await LeaveRenewRun.exists({}));
-    try { await LeaveRenewRun.create({ monthKey, seeded: first }); } catch (e) { return; } // unique = ما يتكرر حتى لو في أكثر من نسخة شغالة
-    if (first) { console.log("🌴 نظام تجديد الإجازات الشهري شغال — أول تجديد مع بداية الشهر الجاي (" + monthKey + " تم تسجيله بدون تجديد)"); return; }
-    const settings = await getSettings();
-    const bal = settings.leaveBalanceDefault ?? CONFIG.DEFAULT_LEAVE_BALANCE;
-    const r = await Personnel.updateMany({}, { $set: { leaveBalance: bal } });
-    const count = r.matchedCount ?? r.n ?? 0;
-    await LeaveRenewRun.updateOne({ monthKey }, { $set: { count, balance: bal } });
-    await logEvent({ action: "تجديد رصيد الإجازات الشهري", actorId: "system", actorTag: "النظام", details: "شهر " + monthKey + " — رجع رصيد " + count + " عسكري إلى " + bal + " يوم" });
-    console.log("🌴 تجديد رصيد الإجازات (" + monthKey + "): " + count + " → " + bal + " يوم");
+async function applyLeaveRenew(filter, amount) {
+    const f = filter || {};
+    const r1 = await Personnel.updateMany(Object.assign({}, f, { leaveBalance: { $type: "number" } }), { $inc: { leaveBalance: amount } });
+    const r2 = await Personnel.updateMany(Object.assign({}, f, { leaveBalance: { $not: { $type: "number" } } }), { $set: { leaveBalance: CONFIG.DEFAULT_LEAVE_BALANCE + amount } });
+    return (r1.matchedCount ?? r1.n ?? 0) + (r2.matchedCount ?? r2.n ?? 0);
 }
-setInterval(() => { renewLeaveBalancesTick().catch(e => console.error("❌ تجديد رصيد الإجازات:", e.message)); }, 60 * 1000);
-setTimeout(() => { renewLeaveBalancesTick().catch(() => {}); }, 30000);
+function leaveAutoNextFrom(base, unit, every) {
+    const d = new Date(base);
+    if (unit === "months") d.setUTCMonth(d.getUTCMonth() + every); else d.setUTCDate(d.getUTCDate() + every);
+    return d;
+}
+async function leaveAutoRenewTick() {
+    const s0 = await getSettings();
+    const a = s0.leaveAutoRenew || {};
+    if (!a.enabled || !a.nextAt || new Date(a.nextAt) > new Date()) return;
+    const every = Math.max(1, parseInt(a.every, 10) || 1), unit = a.unit === "months" ? "months" : "days";
+    const prevNext = new Date(a.nextAt), now = new Date();
+    let next = leaveAutoNextFrom(prevNext, unit, every);
+    while (next <= now) next = leaveAutoNextFrom(next, unit, every); // لو السيرفر كان مطفي ما نكرر التجديد على الفترات الفائتة
+    // حجز ذري: حتى لو في أكثر من نسخة شغالة يتجدد مرة وحدة
+    const claim = await Settings.updateOne({ _id: s0._id, "leaveAutoRenew.nextAt": prevNext }, { $set: { "leaveAutoRenew.nextAt": next, "leaveAutoRenew.lastAt": now } });
+    if (!(claim.modifiedCount ?? claim.nModified ?? 0)) return;
+    const amount = leaveRenewAmountOf(s0);
+    const count = await applyLeaveRenew({}, amount);
+    await logEvent({ action: "تجديد رصيد الإجازات التلقائي", actorId: "system", actorTag: "النظام", details: "زاد " + amount + " يوم على رصيد " + count + " عسكري (كل " + every + (unit === "months" ? " شهر" : " يوم") + ")" });
+    console.log("🌴 تجديد الإجازات التلقائي: +" + amount + " يوم لـ " + count + " عسكري");
+}
+setInterval(() => { leaveAutoRenewTick().catch(e => console.error("❌ تجديد رصيد الإجازات التلقائي:", e.message)); }, 60 * 1000);
+setTimeout(() => { leaveAutoRenewTick().catch(() => {}); }, 30000);
 // تسجيل حضور أثناء الإجازة => تنتهي الإجازة ويُخصم من الرصيد الأيام اللي قضاها فقط
 async function endLeaveOnAttendance(uid) {
     const leave = await LeaveRequest.findOne({ discord: uid, status: "approved" });
@@ -4696,6 +4722,82 @@ app.post("/api/senior/personnel/:discord/update", ensureSeniorAdmin, async (req,
     res.json({ ok: true, personnel: p });
 });
 
+// ── تجديد الإجازات: إعدادات + يدوي (الكل / محددين / فرد واحد) ──
+function leaveRenewAmountFromBody(body, settings) {
+    const raw = body && body.amount;
+    if (raw === undefined || raw === null || raw === "") return leaveRenewAmountOf(settings);
+    const n = parseInt(raw, 10);
+    if (!Number.isFinite(n) || n < 1 || n > 365) return null;
+    return n;
+}
+app.get("/api/senior/leave-renew", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const a = s.leaveAutoRenew || {};
+    res.json({ amount: leaveRenewAmountOf(s), auto: { enabled: !!a.enabled, unit: a.unit === "days" ? "days" : "months", every: a.every || 1, nextAt: a.nextAt || null, lastAt: a.lastAt || null } });
+});
+app.post("/api/senior/leave-renew/settings", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const amount = parseInt(req.body.amount, 10);
+    if (!Number.isFinite(amount) || amount < 1 || amount > 365) return res.status(400).json({ error: "مقدار التجديد لازم يكون من 1 إلى 365 يوم" });
+    const enabled = !!req.body.enabled;
+    const unit = req.body.unit === "days" ? "days" : "months";
+    const every = parseInt(req.body.every, 10);
+    if (enabled) {
+        const max = unit === "months" ? 24 : 365;
+        if (!Number.isFinite(every) || every < 1 || every > max) return res.status(400).json({ error: unit === "months" ? "عدد الأشهر من 1 إلى 24" : "عدد الأيام من 1 إلى 365" });
+    }
+    const prev = s.leaveAutoRenew || {};
+    const changed = !prev.enabled || prev.unit !== unit || prev.every !== (enabled ? every : prev.every) || !prev.nextAt;
+    s.leaveRenewAmount = amount;
+    s.leaveAutoRenew = s.leaveAutoRenew || {};
+    s.leaveAutoRenew.enabled = enabled;
+    s.leaveAutoRenew.unit = unit;
+    if (Number.isFinite(every) && every >= 1) s.leaveAutoRenew.every = every;
+    if (enabled && changed) s.leaveAutoRenew.nextAt = leaveAutoNextFrom(new Date(), unit, s.leaveAutoRenew.every || 1);
+    if (!enabled) s.leaveAutoRenew.nextAt = null;
+    s.markModified("leaveAutoRenew");
+    await s.save();
+    await logEvent({ action: "تعديل نظام تجديد الإجازات", actorId: req.user.id, actorTag: req.user.username, details: "المقدار " + amount + " يوم — التلقائي: " + (enabled ? "كل " + s.leaveAutoRenew.every + (unit === "months" ? " شهر" : " يوم") : "متوقف") });
+    res.json({ ok: true, amount, auto: { enabled, unit, every: s.leaveAutoRenew.every, nextAt: s.leaveAutoRenew.nextAt || null, lastAt: s.leaveAutoRenew.lastAt || null } });
+});
+app.post("/api/senior/leave-renew/all", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const amount = leaveRenewAmountFromBody(req.body, s);
+    if (amount === null) return res.status(400).json({ error: "مقدار التجديد لازم يكون من 1 إلى 365 يوم" });
+    const count = await applyLeaveRenew({}, amount);
+    await logEvent({ action: "تجديد إجازات (الكل)", actorId: req.user.id, actorTag: req.user.username, details: "زاد " + amount + " يوم على رصيد " + count + " عسكري" });
+    res.json({ ok: true, count, amount });
+});
+app.post("/api/senior/leave-renew/selected", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const amount = leaveRenewAmountFromBody(req.body, s);
+    if (amount === null) return res.status(400).json({ error: "مقدار التجديد لازم يكون من 1 إلى 365 يوم" });
+    const ids = Array.from(new Set((Array.isArray(req.body.ids) ? req.body.ids : []).map(x => String(x)).filter(Boolean))).slice(0, 1000);
+    if (!ids.length) return res.status(400).json({ error: "حدد شخص واحد على الأقل" });
+    const count = await applyLeaveRenew({ discord: { $in: ids } }, amount);
+    await logEvent({ action: "تجديد إجازات (محددين)", actorId: req.user.id, actorTag: req.user.username, details: "زاد " + amount + " يوم على رصيد " + count + " عسكري محددين" });
+    res.json({ ok: true, count, amount });
+});
+app.get("/api/senior/personnel/:discord/leave-renew", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const p = await Personnel.findOne({ discord: req.params.discord }, { leaveBalance: 1, registeredName: 1, discordTag: 1 }).lean();
+    if (!p) return res.status(404).json({ error: "غير موجود" });
+    const amount = leaveRenewAmountOf(s), before = p.leaveBalance ?? CONFIG.DEFAULT_LEAVE_BALANCE;
+    res.json({ name: p.registeredName || p.discordTag || req.params.discord, before, amount, after: before + amount });
+});
+app.post("/api/senior/personnel/:discord/leave-renew", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const amount = leaveRenewAmountFromBody(req.body, s);
+    if (amount === null) return res.status(400).json({ error: "مقدار التجديد لازم يكون من 1 إلى 365 يوم" });
+    const p0 = await Personnel.findOne({ discord: req.params.discord }, { leaveBalance: 1 }).lean();
+    if (!p0) return res.status(404).json({ error: "غير موجود" });
+    await applyLeaveRenew({ discord: req.params.discord }, amount);
+    const p = await Personnel.findOne({ discord: req.params.discord });
+    const before = p0.leaveBalance ?? CONFIG.DEFAULT_LEAVE_BALANCE, after = p.leaveBalance ?? (before + amount);
+    await logEvent({ action: "تجديد إجازة (فرد)", discordId: p.discord, discordTag: p.discordTag, actorId: req.user.id, actorTag: req.user.username, details: "رصيد " + (p.registeredName || p.discord) + ": " + before + " ← " + after + " (+" + amount + ")" });
+    res.json({ ok: true, before, after, amount });
+});
+
 async function ensurePointsEditor(req, res, next) {
     if (!req.isAuthenticated()) return res.status(401).json({ error: "غير مسجّل دخول" });
     if (isSeniorAdmin(req.user.id)) return next();
@@ -5713,7 +5815,7 @@ app.post("/api/senior/sectors/:sector/assign", ensureSeniorAdmin, async (req, re
     const { role, discordId } = req.body;
     if (!CONFIG.SECTORS[sector]) return res.status(400).json({ error: "قطاع غير معروف" });
     if (!SECTOR_ROLE_LABELS[role]) return res.status(400).json({ error: "دور غير معروف" });
-    if ((sector === "cyber" || sector === "media") && role === "personnelOfficer") return res.status(400).json({ error: (sector === "media" ? "الهيئة الإعلامية" : "الأمن السيبراني") + " ما يكون لها مسؤول أفراد" });
+    if (sector === "cyber" && role === "personnelOfficer") return res.status(400).json({ error: "الأمن السيبراني ما يكون له مسؤول أفراد" });
     if (!discordId || !discordId.trim()) return res.status(400).json({ error: "حدد الشخص" });
 
     const person = await Personnel.findOne({ discord: discordId.trim() });
@@ -6014,7 +6116,7 @@ app.post("/api/sector/personnel/:discord/note", ensureSectorLeader, async (req, 
 });
 
 app.post("/api/sector/personnel-officer/assign", ensureSectorLeader, async (req, res) => {
-    if (req.sectorInfo.sector === "cyber" || req.sectorInfo.sector === "media") return res.status(400).json({ error: (req.sectorInfo.sector === "media" ? "الهيئة الإعلامية" : "الأمن السيبراني") + " ما يكون لها مسؤول أفراد" });
+    if (req.sectorInfo.sector === "cyber") return res.status(400).json({ error: "الأمن السيبراني ما يكون له مسؤول أفراد" });
     const { discordId } = req.body;
     if (!discordId || !discordId.trim()) return res.status(400).json({ error: "حدد الشخص" });
     const person = await Personnel.findOne({ discord: discordId.trim() });
@@ -20985,7 +21087,7 @@ async function enterSummon() {
 
 async function loadPersonnel() {
     const box = document.getElementById('admin-content');
-    box.innerHTML = \`<div class="card row"><h3 style="margin:0;">الحسابات</h3><button class="btn sm" style="background:#78350f;color:#fff;" onclick="openWarnAllForm()">📢 إشعار للجميع</button></div><div class="card"><input id="p-search" placeholder="بحث بالاسم / اليونت / رقم البطاقة" onkeyup="if(event.key==='Enter') searchPersonnel()"><button class="btn sm" onclick="searchPersonnel()">بحث</button></div><div id="p-list"></div>\`;
+    box.innerHTML = \`<div class="card row"><h3 style="margin:0;">الحسابات</h3><div class="row" style="gap:6px;"><button class="btn sm" style="background:#065f46;color:#fff;" onclick="openLeaveRenewForm()">🌴 تجديد الإجازات</button><button class="btn sm" style="background:#78350f;color:#fff;" onclick="openWarnAllForm()">📢 إشعار للجميع</button></div></div><div class="card"><input id="p-search" placeholder="بحث بالاسم / اليونت / رقم البطاقة" onkeyup="if(event.key==='Enter') searchPersonnel()"><button class="btn sm" onclick="searchPersonnel()">بحث</button></div><div id="p-list"></div>\`;
     searchPersonnel();
 }
 let personnelCache = [];
@@ -21002,13 +21104,14 @@ async function searchPersonnel() {
             <div class="row">
                 <div>
                     <b>\${p.registeredName || p.discordTag}</b> <span style="color:var(--muted);font-size:12px;">\${p.unit || ''} • \${p.rank}</span>
-                    <div style="font-size:13px;color:#94a3b8;">النقاط: \${p.points} \${p.isBlocked ? '• 🚫 موقوف' : ''} • رقم البطاقة: \${p.cardNumber || '-'}</div>
+                    <div style="font-size:13px;color:#94a3b8;">النقاط: \${p.points} \${p.isBlocked ? '• 🚫 موقوف' : ''} • 🌴 الإجازات: \${p.leaveBalance == null ? '-' : p.leaveBalance} • رقم البطاقة: \${p.cardNumber || '-'}</div>
                 </div>
                 <div class="row" style="gap:6px;">
                     \${devLoginBtn(p.discord)}
                     <button class="btn sm gray" onclick="openCardModal('\${p.discord}')">🪪 البطاقة</button>
                     <button class="btn sm gray" onclick="toggleEdit(\${i})">تعديل</button>
                     <button class="btn sm gray" onclick="addNote('\${p.discord}')">ملاحظة</button>
+                    <button class="btn sm" style="background:#065f46;color:#fff;" onclick="renewOneLeave(\${i})">🌴 تجديد إجازة</button>
                     <button class="btn sm" style="background:#7f1d1d;color:#fff;" onclick="openWarnForm('\${p.discord}','/api/senior/personnel/')">⚠️ تحذير</button>
                     <button class="btn sm \${p.isBlocked ? '' : 'danger'}" onclick="toggleBlock('\${p.discord}', \${!p.isBlocked})">\${p.isBlocked ? 'إلغاء الإيقاف' : 'إيقاف (بند)'}</button>
                     <button class="btn sm danger" onclick="deletePersonnel('\${p.discord}', '\${(p.registeredName || p.discordTag || '').replace(/'/g, "\\\\'")}')">🗑️ حذف نهائي</button>
@@ -21062,6 +21165,128 @@ function addNote(discordId) {
 function toggleBlock(discordId, blocked) {
     api('/api/senior/personnel/' + discordId + '/block', { method: 'POST', body: JSON.stringify({ blocked }) })
         .then(() => { toast('تم التحديث'); searchPersonnel(); }).catch(e => toast(e.message));
+}
+/* ── تجديد الإجازات (يدوي: الكل / مستثنى / فرد — وتلقائي: كل X يوم/شهر) ── */
+let LR = { amount: 10, auto: {}, picked: {}, list: [] };
+async function lrLoad() {
+    const d = await api('/api/senior/leave-renew', { noLock: true });
+    LR.amount = d.amount; LR.auto = d.auto || {};
+    return d;
+}
+function lrDate(d) { try { return new Date(d).toLocaleString('ar-SA', { dateStyle: 'short', timeStyle: 'short' }); } catch (e) { return ''; } }
+function lrAmountNow() {
+    const el = document.getElementById('lr-amount');
+    const v = el ? parseInt(el.value, 10) : LR.amount;
+    return (isFinite(v) && v >= 1 && v <= 365) ? v : null;
+}
+async function openLeaveRenewForm() {
+    const box = document.getElementById('wf-box');
+    box.innerHTML = '<h3>🌴 تجديد الإجازات</h3><div style="color:var(--muted);">جارِ التحميل...</div>';
+    document.getElementById('wf-overlay').classList.add('open');
+    try { await lrLoad(); } catch (e) { toast(e.message); closeWarnForm(); return; }
+    const a = LR.auto || {};
+    const info = a.enabled
+        ? ('✅ شغّال — كل ' + a.every + (a.unit === 'months' ? ' شهر' : ' يوم') + (a.nextAt ? ' • التجديد الجاي: ' + lrDate(a.nextAt) : '') + (a.lastAt ? ' • آخر تجديد: ' + lrDate(a.lastAt) : ''))
+        : '⏸️ متوقف';
+    box.innerHTML =
+        '<h3>🌴 تجديد رصيد الإجازات</h3>' +
+        '<div style="color:var(--muted);font-size:13px;margin-bottom:8px;">التجديد يزيد على رصيد الشخص الحالي مهما كان. مثال: رصيده 5 وتجدد له +10 يصير 15.</div>' +
+        '<label>مقدار التجديد (أيام تنضاف على الرصيد)</label><input type="number" id="lr-amount" min="1" max="365" value="' + LR.amount + '">' +
+        '<div class="wf-actions"><button class="btn sm" onclick="lrManualAll()">🔄 تجديد للكل</button><button class="btn sm gray" onclick="lrOpenPicker()">🎯 مستثنى (أحدد مين يتجدد)</button></div>' +
+        '<div style="border-top:1px solid var(--border);margin-top:16px;padding-top:12px;"><b>⏱️ نظام التجديد التلقائي</b>' +
+        '<div style="color:var(--muted);font-size:12px;margin:4px 0 8px;">' + info + '</div>' +
+        '<label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="lr-auto-on" style="width:auto;"' + (a.enabled ? ' checked' : '') + '> تفعيل التجديد التلقائي</label>' +
+        '<label>كل كم</label><input type="number" id="lr-auto-every" min="1" max="365" value="' + (a.every || 1) + '">' +
+        '<label>الوحدة</label><select id="lr-auto-unit"><option value="days"' + (a.unit === 'days' ? ' selected' : '') + '>يوم</option><option value="months"' + (a.unit !== 'days' ? ' selected' : '') + '>شهر</option></select>' +
+        '<div class="wf-actions"><button class="btn sm" onclick="lrSaveSettings()">💾 حفظ الإعدادات</button></div></div>' +
+        '<div class="wf-actions"><button class="btn gray sm" onclick="closeWarnForm()">إغلاق</button></div>';
+}
+async function lrSaveSettings() {
+    const amount = lrAmountNow();
+    if (amount === null) return toast('مقدار التجديد من 1 إلى 365');
+    const body = {
+        amount: amount,
+        enabled: document.getElementById('lr-auto-on').checked,
+        every: parseInt(document.getElementById('lr-auto-every').value, 10),
+        unit: document.getElementById('lr-auto-unit').value,
+    };
+    try {
+        await api('/api/senior/leave-renew/settings', { method: 'POST', body: JSON.stringify(body) });
+        toast('✅ تم حفظ إعدادات التجديد');
+        openLeaveRenewForm();
+    } catch (e) { toast(e.message); }
+}
+async function lrManualAll() {
+    const amount = lrAmountNow();
+    if (amount === null) return toast('مقدار التجديد من 1 إلى 365');
+    if (!(await confirmModal('راح يتجدد رصيد كل العسكريين: يزيد ' + amount + ' يوم فوق رصيد كل واحد مهما كان عنده. متأكد؟'))) return;
+    try {
+        const r = await api('/api/senior/leave-renew/all', { method: 'POST', body: JSON.stringify({ amount: amount }) });
+        toast('✅ تم تجديد إجازات ' + r.count + ' عسكري');
+        closeWarnForm();
+        if (currentAdminTab === 'personnel') searchPersonnel();
+    } catch (e) { toast(e.message); }
+}
+function lrOpenPicker() {
+    const amount = lrAmountNow();
+    if (amount === null) return toast('مقدار التجديد من 1 إلى 365');
+    LR.amount = amount; LR.picked = {}; LR.list = [];
+    document.getElementById('wf-box').innerHTML =
+        '<h3>🎯 اختر مين يتجدد رصيده</h3>' +
+        '<div style="color:var(--muted);font-size:13px;margin-bottom:8px;">اللي تحددهم بس يتجدد رصيدهم (+' + amount + ' يوم) والباقي ما يتغير. تقدر تبحث وتحدد من أكثر من بحث.</div>' +
+        '<div class="row" style="gap:6px;"><input id="lr-q" placeholder="بحث بالاسم / اليونت / رقم البطاقة" onkeyup="if(event.keyCode===13) lrSearch()" style="flex:1;"><button class="btn sm" onclick="lrSearch()">بحث</button></div>' +
+        '<div id="lr-list" style="max-height:45vh;overflow:auto;margin-top:8px;"></div>' +
+        '<div id="lr-count" style="margin-top:8px;font-size:13px;color:var(--muted);"></div>' +
+        '<div class="wf-actions"><button class="btn gray sm" onclick="openLeaveRenewForm()">رجوع</button><button class="btn sm" onclick="lrSubmitSelected()">🌴 تجديد المحددين</button></div>';
+    lrSearch();
+}
+async function lrSearch() {
+    const qEl = document.getElementById('lr-q');
+    const q = qEl ? qEl.value : '';
+    const box = document.getElementById('lr-list');
+    if (!box) return;
+    box.innerHTML = '<div style="color:var(--muted);">جارِ التحميل...</div>';
+    try {
+        const r = await api('/api/senior/personnel?q=' + encodeURIComponent(q), { noLock: true });
+        LR.list = r.list || [];
+    } catch (e) { box.innerHTML = '<div style="color:#f87171;">' + cardEsc(e.message) + '</div>'; return; }
+    box.innerHTML = LR.list.map(function (p, i) {
+        return '<label class="card" style="display:flex;gap:8px;align-items:center;margin:0 0 6px;cursor:pointer;">' +
+            '<input type="checkbox" style="width:auto;" ' + (LR.picked[p.discord] ? 'checked ' : '') + 'onchange="lrToggle(' + i + ', this.checked)">' +
+            '<span><b>' + cardEsc(p.registeredName || p.discordTag || p.discord) + '</b> <span style="color:var(--muted);font-size:12px;">' + cardEsc(p.unit || '') + ' • رصيده ' + (p.leaveBalance == null ? '-' : p.leaveBalance) + '</span></span></label>';
+    }).join('') || '<div style="color:var(--muted);">لا نتائج</div>';
+    lrCount();
+}
+function lrToggle(i, on) {
+    const p = LR.list[i]; if (!p) return;
+    if (on) LR.picked[p.discord] = p.registeredName || p.discordTag || p.discord; else delete LR.picked[p.discord];
+    lrCount();
+}
+function lrCount() {
+    const el = document.getElementById('lr-count');
+    if (el) el.textContent = 'المحددين: ' + Object.keys(LR.picked).length;
+}
+async function lrSubmitSelected() {
+    const ids = Object.keys(LR.picked);
+    if (!ids.length) return toast('حدد شخص واحد على الأقل');
+    if (!(await confirmModal('راح يتجدد رصيد ' + ids.length + ' عسكري (+' + LR.amount + ' يوم لكل واحد) والباقي ما يتغير. متأكد؟'))) return;
+    try {
+        const r = await api('/api/senior/leave-renew/selected', { method: 'POST', body: JSON.stringify({ ids: ids, amount: LR.amount }) });
+        toast('✅ تم تجديد إجازات ' + r.count + ' عسكري');
+        closeWarnForm();
+        if (currentAdminTab === 'personnel') searchPersonnel();
+    } catch (e) { toast(e.message); }
+}
+async function renewOneLeave(i) {
+    const p = personnelCache[i]; if (!p) return;
+    let pv;
+    try { pv = await api('/api/senior/personnel/' + p.discord + '/leave-renew', { noLock: true }); } catch (e) { return toast(e.message); }
+    if (!(await confirmModal('رصيد إجازات ' + pv.name + ' الحين: ' + pv.before + ' يوم — بعد التجديد (+' + pv.amount + '): ' + pv.after + ' يوم. متأكد؟'))) return;
+    try {
+        const r = await api('/api/senior/personnel/' + p.discord + '/leave-renew', { method: 'POST', body: JSON.stringify({ amount: pv.amount }) });
+        toast('✅ تم التجديد: ' + r.before + ' ← ' + r.after);
+        searchPersonnel();
+    } catch (e) { toast(e.message); }
 }
 let newVehiclePhoto = null;
 async function loadVehicles() {
@@ -26111,12 +26336,12 @@ async function mediaRoleOf(uid) {
     if (hit && Date.now() - hit.t < 15000) return hit.v;
     const settings = await getSettings();
     const sl = secLead(settings, MEDIA_SECTOR_KEY) || {};
-    const isCommander = !!uid && sl.commanderId === uid, isDeputy = !!uid && sl.deputyId === uid;
+    const isCommander = !!uid && sl.commanderId === uid, isDeputy = !!uid && sl.deputyId === uid, isPO = !!uid && sl.personnelOfficerId === uid;
     const senior = isSeniorAdmin(uid);
     const acc = await Account.findOne({ uid }, { sector: 1 }).lean();
     const isMember = !!(acc && acc.sector === MEDIA_SECTOR_KEY);
-    const isMedia = isCommander || isDeputy || isMember;
-    const v = { isMedia, isLeader: isCommander || isDeputy || senior, isCommander, isDeputy, isMember, canOpen: isMedia || senior };
+    const isMedia = isCommander || isDeputy || isPO || isMember;
+    const v = { isMedia, isLeader: isCommander || isDeputy || isPO || senior, isCommander, isDeputy, isPO, isMember, canOpen: isMedia || senior };
     mediaRoleCache.set(uid, { t: Date.now(), v });
     return v;
 }
@@ -26287,7 +26512,7 @@ app.post("/api/media/snaps", mediaAuth, async (req, res) => {
         if (!image) return res.status(400).json({ error: "ضع صورة صحيحة (حجمها أقل من 4MB)" });
         if ((await MediaSnap.countDocuments({ uid: req.user.id, status: "pending" })) >= 8) return res.status(429).json({ error: "عندك 8 سنابات بانتظار المراجعة، انتظر القائد يراجعها" });
         const name = await mediaName(req.user.id);
-        const isLead = !!(req.mr.isCommander || req.mr.isDeputy);
+        const isLead = !!(req.mr.isCommander || req.mr.isDeputy || req.mr.isPO);
         const s = await MediaSnap.create(Object.assign({
             uid: req.user.id, name, sector, sectorLabel: CONFIG.SECTORS[sector], hasDesign: !!req.body.hasDesign,
             designId: req.body.designId ? String(req.body.designId).slice(0, 40) : null, caption: String(req.body.caption || "").trim().slice(0, 400), image,
@@ -26298,7 +26523,7 @@ app.post("/api/media/snaps", mediaAuth, async (req, res) => {
             return res.json({ ok: true, id: String(s._id), auto: true });
         }
         const settings = await getSettings(); const sl = secLead(settings, MEDIA_SECTOR_KEY) || {};
-        [sl.commanderId, sl.deputyId].filter(Boolean).forEach(t => pushUid(t, { title: CONFIG.SITE_NAME, body: "📸 سناب أمني جديد من " + name + " ينتظر مراجعتك", tag: "media-snap-new", ttl: 86400 }).catch(() => {}));
+        [sl.commanderId, sl.deputyId, sl.personnelOfficerId].filter(Boolean).forEach(t => pushUid(t, { title: CONFIG.SITE_NAME, body: "📸 سناب أمني جديد من " + name + " ينتظر مراجعتك", tag: "media-snap-new", ttl: 86400 }).catch(() => {}));
         await mediaLog({ kind: "snap", uid: req.user.id, name, reason: "رفع سناب — " + CONFIG.SECTORS[sector], byId: req.user.id, byName: name });
         res.json({ ok: true, id: String(s._id) });
     } catch (e) { console.error("❌ /api/media/snaps:", e.message); res.status(500).json({ error: "تعذر إرسال السناب" }); }
@@ -26360,11 +26585,11 @@ app.post("/api/media/snaps/:id/review", mediaLeaderAuth, async (req, res) => {
 // ---------- الأعضاء والرتب ----------
 app.get("/api/media/members", mediaLeaderAuth, async (req, res) => {
     const settings = await getSettings(); const sl = secLead(settings, MEDIA_SECTOR_KEY) || {};
-    const ids = Array.from(new Set((await mediaMemberIds()).concat([sl.commanderId, sl.deputyId].filter(Boolean))));
+    const ids = Array.from(new Set((await mediaMemberIds()).concat([sl.commanderId, sl.deputyId, sl.personnelOfficerId].filter(Boolean))));
     const [pm, nm] = await Promise.all([mediaProfiles(ids), ids.length ? mediaNames(ids) : {}]);
     const grp = async st => { const a = await MediaSnap.aggregate([{ $match: { status: st } }, { $group: { _id: "$uid", n: { $sum: 1 } } }]); const o = {}; a.forEach(x => { o[x._id] = x.n; }); return o; };
     const [ap, pe] = await Promise.all([grp("approved"), grp("pending")]);
-    const list = ids.map(id => { const p = pm[id] || {}; return { uid: id, name: nm[id] || id, rank: p.rankName || "", rankId: p.rankId || null, points: p.points || 0, approved: ap[id] || 0, pending: pe[id] || 0, role: id === sl.commanderId ? "قائد" : id === sl.deputyId ? "نائب" : "عضو" }; })
+    const list = ids.map(id => { const p = pm[id] || {}; return { uid: id, name: nm[id] || id, rank: p.rankName || "", rankId: p.rankId || null, points: p.points || 0, approved: ap[id] || 0, pending: pe[id] || 0, role: id === sl.commanderId ? "قائد" : id === sl.deputyId ? "نائب" : id === sl.personnelOfficerId ? "مسؤول أفراد" : "عضو" }; })
         .sort((a, b) => b.points - a.points);
     res.json({ list });
 });
@@ -26377,7 +26602,7 @@ app.post("/api/media/members/rank", mediaLeaderAuth, async (req, res) => {
         const uid = String(req.body.uid || "");
         if (uid === req.user.id) return res.status(400).json({ error: "ما تقدر تعدّل رتبة نفسك" });
         const settings = await getSettings(); const sl = secLead(settings, MEDIA_SECTOR_KEY) || {};
-        const ids = (await mediaMemberIds()).concat([sl.commanderId, sl.deputyId].filter(Boolean));
+        const ids = (await mediaMemberIds()).concat([sl.commanderId, sl.deputyId, sl.personnelOfficerId].filter(Boolean));
         if (!ids.includes(uid)) return res.status(400).json({ error: "هذا مو من الهيئة الإعلامية" });
         let rankId = null, rankName = "";
         if (req.body.rankId) {
@@ -26444,13 +26669,14 @@ app.get("/api/media/log", mediaLeaderAuth, async (req, res) => {
 app.get("/api/owner/media-team", ensureAuth, async (req, res) => {
     if (!isOwnerUid(req.user.id)) return res.status(403).json({ error: "غير مصرح" });
     const st = await getSettings(); const sl = secLead(st, MEDIA_SECTOR_KEY) || {};
-    const members = (await mediaMemberIds()).filter(i => i !== sl.commanderId && i !== sl.deputyId);
+    const members = (await mediaMemberIds()).filter(i => i !== sl.commanderId && i !== sl.deputyId && i !== sl.personnelOfficerId);
     const ps = members.length ? await Personnel.find({ discord: { $in: members } }, { discord: 1, registeredName: 1 }).lean() : [];
     const pn = {}; ps.forEach(p => { pn[p.discord] = p.registeredName; });
     const fix = async ids => (await admRows(ids)).map(r => Object.assign(r, pn[r.uid] ? { name: pn[r.uid] } : {}));
     res.json({ groups: [
         { key: "commander", label: "🎖️ قائد الهيئة الإعلامية", rows: await fix([sl.commanderId].filter(Boolean)) },
         { key: "deputy", label: "🎖️ نائب الهيئة الإعلامية", rows: await fix([sl.deputyId].filter(Boolean)) },
+        { key: "personnelOfficer", label: "👥 مسؤول أفراد الهيئة الإعلامية", rows: await fix([sl.personnelOfficerId].filter(Boolean)) },
         { key: "members", label: "📸 أعضاء الهيئة الإعلامية", rows: await fix(members) },
     ] });
 });
@@ -26486,7 +26712,7 @@ async function mediaInactiveSweep() {
         if (!cfg.inactiveDays) return;
         const cutoff = new Date(Date.now() - cfg.inactiveDays * 86400000);
         const st = await getSettings(); const sl = secLead(st, MEDIA_SECTOR_KEY) || {};
-        const ids = (await mediaMemberIds()).filter(i => i !== sl.commanderId && i !== sl.deputyId);
+        const ids = (await mediaMemberIds()).filter(i => i !== sl.commanderId && i !== sl.deputyId && i !== sl.personnelOfficerId);
         if (!ids.length) return;
         const [recent, profs, accs] = await Promise.all([
             MediaSnap.distinct("uid", { uid: { $in: ids }, createdAt: { $gte: cutoff } }),
