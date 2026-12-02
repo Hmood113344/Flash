@@ -869,6 +869,11 @@ const SettingsSchema = new mongoose.Schema({
         violationsOfficers: { type: [{ _id: false, id: String, name: String }], default: [] },
     },
     highCommand: { type: [{ id: String, name: String }], default: [] },
+    generalSecurity: {
+        commanderId: { type: String, default: null }, commanderName: { type: String, default: null },
+        deputyId: { type: String, default: null }, deputyName: { type: String, default: null },
+        members: { type: [{ _id: false, id: String, name: String }], default: [] },
+    },
     violationsOfficers: { type: [{ id: String, name: String }], default: [] },
     violationsOfficerId: { type: String, default: null },
     violationsOfficerName: { type: String, default: null },
@@ -1234,9 +1239,10 @@ async function checkAutoPromotion(discordId) {
         if (threshold <= 0 || p.points < threshold) break;
         const oldRank = p.rank;
         p.rank = CONFIG.MILITARY_RANKS[idx + 1];
-        p.points -= threshold;
         promoted = true;
         await logEvent({ action: "ترقية تلقائية", discordId, discordTag: p.discordTag, actorId: "نظام تلقائي", actorTag: "🤖 نظام تلقائي", details: `${oldRank} ← ${p.rank} (وصل للنقاط المطلوبة)` });
+        const nextThreshold = await getThreshold(p.rank, settings);
+        if (nextThreshold <= threshold) break;
     }
     if (promoted) {
         p.warnings.push({
@@ -3044,6 +3050,8 @@ app.get("/api/me", ensureAuth, async (req, res) => {
         isHighCommand: isHighCommand(req.user.id, settings),
         cyber: meCyber,
         media: meMedia,
+        gs: gsRoleOf(req.user.id, settings),
+        tg: await tgMeBadge(req.user.id, settings),
         cyberLocked: underInvestigation.has(req.user.id),
         deviceLocked: meDevLocked,
         unassigned: meUnassigned,
@@ -4704,7 +4712,10 @@ app.post("/api/senior/personnel/:discord/update", ensureSeniorAdmin, async (req,
         update.rank = newRank;
 
         const explicitPoints = points !== undefined && points !== "" && !isNaN(parseInt(points));
-        if (!explicitPoints && existing && newRank !== existing.rank) update.points = await pointsForReachingRank(newRank, settings);
+        if (!explicitPoints && existing && newRank !== existing.rank) {
+            const base = await pointsForReachingRank(newRank, settings);
+            update.points = rankIndex(newRank) > rankIndex(existing.rank) ? Math.max(existing.points || 0, base) : base;
+        }
     }
     if (points !== undefined && points !== "" && !isNaN(parseInt(points))) update.points = Math.max(0, parseInt(points));
 
@@ -6331,7 +6342,7 @@ app.post("/api/high-command/promotion-requests/:id/approve", ensureHighCommand, 
     const settings = await getSettings();
     const oldRank = p.rank;
     p.rank = r.toRank;
-    p.points = r.direction === "up" ? await pointsForReachingRank(r.toRank, settings) : 0;
+    p.points = r.direction === "up" ? Math.max(p.points || 0, await pointsForReachingRank(r.toRank, settings)) : 0;
     await p.save();
     r.status = "approved"; r.reviewedBy = req.user.id; r.reviewedByTag = req.user.username + " (القيادة العليا)"; r.reviewedAt = new Date();
     await r.save();
@@ -8313,7 +8324,8 @@ app.post("/api/support/admin/tickets/:id/person", async (req, res) => {
         if (!CONFIG.MILITARY_RANKS.includes(newRank)) return res.status(400).json({ error: "رتبة غير موجودة" });
         if (newRank !== p.rank) {
             update.rank = newRank;
-            update.points = await pointsForReachingRank(newRank);
+            const base = await pointsForReachingRank(newRank);
+            update.points = rankIndex(newRank) > rankIndex(p.rank) ? Math.max(p.points || 0, base) : base;
         }
     }
     if (sector !== undefined) {
@@ -10770,6 +10782,7 @@ const FlNotif = mongoose.model("FlNotif", new mongoose.Schema({
     type: { type: String, default: "info" },       // info / success / warning / danger
     body: String,
     url: { type: String, default: "/" },           // وين يودّيك الضغط على الإشعار (?go=...)
+    meta: { type: mongoose.Schema.Types.Mixed, default: null },
     read: { type: Boolean, default: false },
     createdAt: { type: Date, default: Date.now, index: true },
 }));
@@ -10793,18 +10806,20 @@ const FL_NOTIF_KINDS = [
     ["notice-",     "warning", "📌 إشعار إداري"],          // الإشعار الإداري توست برتقالي
     ["adm-",        "info",    "📢 رسالة من الإدارة"],     // إشعار مخصص من الكبار (النوع يتحدد من level)
     ["bank-",       "info",    "🏦 بنك فلاش"],
+    ["gs-circ-",    "info",    "📢 تعميم من قائد الأمن العام"],
+    ["gs-pr-",      "info",    "⭐ طلب نقاط / رتب"],
 ];
 function flNotifMeta(opts) {
     const tag = String(opts.tag || "");
     const m = FL_NOTIF_KINDS.find(k => tag.startsWith(k[0]));
-    const type = ["info", "success", "warning", "danger"].includes(opts.level) ? opts.level : (m ? m[1] : "info");
+    const type = ["info", "success", "warning", "danger", "circular"].includes(opts.level) ? opts.level : (m ? m[1] : "info");
     return { type, label: String(opts.label || (m ? m[2] : "🔔 إشعار")).slice(0, 60), kind: m ? m[0] : "gen" };
 }
 async function flRecordNotif(uid, opts) {
     try {
         if (!uid || !opts || opts.noRecord || !opts.body) return;
         const meta = flNotifMeta(opts);
-        const doc = await FlNotif.create({ uid: String(uid), kind: meta.kind, label: meta.label, type: meta.type, body: String(opts.body).slice(0, 300), url: opts.url || pushUrlFor(opts.tag) });
+        const doc = await FlNotif.create({ uid: String(uid), kind: meta.kind, label: meta.label, type: meta.type, body: String(opts.body).slice(0, 300), url: opts.url || pushUrlFor(opts.tag), meta: opts.meta || null });
         sseBroadcast("fnotif", { id: String(doc._id) }, c => c.uid === String(uid));
     } catch (e) { console.error("❌ fnotif:", e.message); }
 }
@@ -10816,7 +10831,7 @@ app.get("/api/fnotif", async (req, res) => {
         const list = await FlNotif.find({ uid: req.user.id, read: false }).sort({ createdAt: -1 }).limit(20).lean();
         const since = parseInt(req.query.since, 10);
         const unseen = since > 0 ? await FlNotif.countDocuments({ uid: req.user.id, createdAt: { $gt: new Date(since) } }) : 0;
-        res.json({ unseen, list: list.map(n => ({ id: String(n._id), type: n.type, kind: n.kind, label: n.label, body: n.body, url: n.url, createdAt: n.createdAt })) });
+        res.json({ unseen, list: list.map(n => ({ id: String(n._id), type: n.type, kind: n.kind, label: n.label, body: n.body, url: n.url, createdAt: n.createdAt, meta: n.type === "circular" ? (n.meta || null) : null })) });
     } catch (e) { res.json({ list: [] }); }
 });
 // سجل الإشعارات (آخر 30 يوم) لمركز الإشعارات
@@ -10824,7 +10839,7 @@ app.get("/api/fnotif/all", async (req, res) => {
     if (!req.isAuthenticated()) return res.json({ list: [] });
     try {
         const list = await FlNotif.find({ uid: req.user.id }).sort({ createdAt: -1 }).limit(50).lean();
-        res.json({ list: list.map(n => ({ id: String(n._id), type: n.type, label: n.label, body: n.body, url: n.url, createdAt: n.createdAt })) });
+        res.json({ list: list.map(n => ({ id: String(n._id), type: n.type, label: n.label, body: n.body, url: n.url, createdAt: n.createdAt, meta: n.type === "circular" ? (n.meta || null) : null })) });
     } catch (e) { res.json({ list: [] }); }
 });
 app.put("/api/fnotif/read", async (req, res) => {
@@ -12735,18 +12750,6 @@ app.get("/", (req, res) => {
     body { background: linear-gradient(135deg, #0a1628 0%, #0d1f3c 40%, #0a2744 70%, #0d3060 100%); color: var(--text); min-height: 100vh; }
     #warn-banner { position: sticky; top: 0; z-index: 1000; width: 100%; background: linear-gradient(90deg,#7f1d1d,#991b1b); color: #fecaca; text-align: center; padding: 10px 14px; font-weight: bold; font-size: 13px; box-shadow: 0 2px 10px rgba(0,0,0,0.4); }
     nav { background: rgba(5,15,30,0.95); backdrop-filter: blur(15px); border-bottom: 1px solid rgba(59,130,246,0.3); padding: 0 1.2rem; display: flex; align-items: center; justify-content: space-between; height: 62px; position: sticky; top: 37px; z-index: 900; }
-    #fm-overlay { position: fixed; inset: 0; background: rgba(5,10,20,0.72); backdrop-filter: blur(3px); z-index: 7000; display: none; align-items: center; justify-content: center; padding: 16px; }
-    #fm-overlay.open { display: flex; }
-    #fm-box { background: linear-gradient(160deg, #0d1f3c, #0a1628); border: 1px solid var(--border); border-radius: 14px; width: 100%; max-width: 380px; padding: 20px; box-shadow: 0 15px 45px rgba(0,0,0,0.5); animation: fmPop .15s ease; }
-    @keyframes fmPop { from { transform: scale(0.94); opacity: 0; } to { transform: scale(1); opacity: 1; } }
-    #fm-msg { font-size: 15px; line-height: 1.6; margin-bottom: 14px; white-space: pre-wrap; }
-    #fm-input { width: 100%; background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 8px; color: var(--text); padding: 10px 12px; font-size: 14px; margin-bottom: 16px; font-family: inherit; }
-    #fm-input:focus { outline: none; border-color: var(--gold-soft); }
-    #fm-actions { display: flex; gap: 10px; justify-content: flex-start; }
-    #fm-actions button { border: none; border-radius: 8px; padding: 9px 18px; font-size: 14px; font-weight: bold; cursor: pointer; font-family: inherit; }
-    #fm-ok { background: linear-gradient(135deg, var(--gold), var(--green)); color: #fff; }
-    #fm-cancel { background: rgba(255,255,255,0.08); color: var(--text); }
-    #fm-ok:active, #fm-cancel:active { transform: scale(0.97); }
     .cs-wrap { position: relative; margin-bottom: 10px; }
     .cs-trigger { width: 100%; text-align: right; background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 8px; color: var(--text); padding: 10px 12px; font-size: 14px; font-family: inherit; cursor: pointer; display: flex; justify-content: space-between; align-items: center; }
     .cs-trigger::after { content: '˅'; color: var(--muted); margin-inline-start: 8px; }
@@ -13489,16 +13492,6 @@ ${__DEV_MODE__ ? '<div style="position:fixed;top:0;left:50%;transform:translateX
     <button id="owner-stealth-btn" class="btn sm" style="background:#374151;" onclick="offaToggleStealth()">👻 وضع التخفي</button>
     <button id="owner-lock-btn" class="btn sm danger" onclick="offaToggleLockdown()">🚨 إغلاق الموقع</button>
 </div>
-<div id="fm-overlay">
-    <div id="fm-box">
-        <div id="fm-msg"></div>
-        <input id="fm-input" type="text">
-        <div id="fm-actions">
-            <button id="fm-ok" type="button"></button>
-            <button id="fm-cancel" type="button">إلغاء</button>
-        </div>
-    </div>
-</div>
 <div id="photo-page" onclick="if(event.target===this) closePhotoPage()">
   <div class="pp-card">
     <div class="pp-bar"><span class="pp-title">📷 الصورة</span><button class="pp-back" onclick="closePhotoPage()">✕ إغلاق</button></div>
@@ -13686,36 +13679,6 @@ function toast(msg) {
     const t = document.getElementById('toast');
     t.textContent = msg; t.style.display = 'block';
     setTimeout(() => t.style.display = 'none', 2800);
-}
-function _fmOpen(msg, opts) {
-    return new Promise(resolve => {
-        const overlay = document.getElementById('fm-overlay');
-        const input = document.getElementById('fm-input');
-        const okBtn = document.getElementById('fm-ok');
-        const cancelBtn = document.getElementById('fm-cancel');
-        document.getElementById('fm-msg').textContent = msg;
-        input.style.display = opts.isPrompt ? 'block' : 'none';
-        input.value = opts.defaultValue != null ? opts.defaultValue : '';
-        okBtn.textContent = opts.okText || 'تأكيد';
-        overlay.classList.add('open');
-        if (opts.isPrompt) setTimeout(() => { input.focus(); input.select(); }, 30);
-        function cleanup(result) {
-            overlay.classList.remove('open');
-            okBtn.onclick = null; cancelBtn.onclick = null;
-            input.onkeydown = null; overlay.onclick = null;
-            resolve(result);
-        }
-        okBtn.onclick = () => cleanup(opts.isPrompt ? input.value : true);
-        cancelBtn.onclick = () => cleanup(opts.isPrompt ? null : false);
-        overlay.onclick = (e) => { if (e.target === overlay) cleanup(opts.isPrompt ? null : false); };
-        if (opts.isPrompt) input.onkeydown = (e) => { if (e.key === 'Enter') cleanup(input.value); if (e.key === 'Escape') cleanup(null); };
-    });
-}
-function promptModal(msg, defaultValue) {
-    return _fmOpen(msg, { isPrompt: true, defaultValue, okText: 'تأكيد' });
-}
-function confirmModal(msg) {
-    return _fmOpen(msg, { isPrompt: false, okText: 'متأكد' });
 }
 function csToggle(baseId) {
     const menu = document.getElementById(baseId + '-menu');
@@ -16174,7 +16137,36 @@ function fnToast(n) {
     var closed = false;
     function close() { if (closed) return; closed = true; t.classList.add('out'); setTimeout(function () { t.remove(); }, 280); }
     setTimeout(close, FN_MS);
-    t.onclick = function () { close(); fnGo(n); };
+    var sx = 0, dx = 0, drag = false, moved = false;
+    t.style.touchAction = 'pan-y';
+    t.addEventListener('pointerdown', function (e) {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        sx = e.clientX; dx = 0; drag = true; moved = false;
+        t.style.transition = 'none';
+        try { t.setPointerCapture(e.pointerId); } catch (x) {}
+    });
+    t.addEventListener('pointermove', function (e) {
+        if (!drag || closed) return;
+        dx = e.clientX - sx;
+        if (Math.abs(dx) > 8) moved = true;
+        t.style.transform = 'translateX(' + (dx > 0 ? dx : dx * 0.15) + 'px)';
+        t.style.opacity = String(Math.max(0.3, 1 - Math.max(0, dx) / 260));
+        if (dx >= 140) {
+            drag = false; closed = true; moved = true;
+            t.style.transition = 'transform 0.2s, opacity 0.2s';
+            t.style.transform = 'translateX(340px)'; t.style.opacity = '0';
+            setTimeout(function () { t.remove(); }, 230);
+        }
+    });
+    function endDrag() {
+        if (!drag) return;
+        drag = false;
+        if (closed) return;
+        t.style.transition = ''; t.style.transform = ''; t.style.opacity = '';
+    }
+    t.addEventListener('pointerup', endDrag);
+    t.addEventListener('pointercancel', endDrag);
+    t.onclick = function () { if (moved) { moved = false; return; } close(); fnGo(n); };
     if (type === 'warning') fnVib([300, 100, 300, 100, 200]); else if (type === 'success') fnVib([30, 60, 30]); else fnVib([40]);
 }
 function fnDanger(n) {
@@ -16220,6 +16212,7 @@ async function fnCheck() {
             if (FN.shown[n.id]) return;
             FN.shown[n.id] = 1;
             if (n.kind === 'warn-') { checkPendingWarning(); markRead.push(n.id); return; }
+            if (n.type === 'circular') { fnCircular(n); return; }
             if (n.type === 'danger') { fnDanger(n); return; }
             markRead.push(n.id);
             if (Date.now() - new Date(n.createdAt).getTime() < 86400000) toasts.push(n);
@@ -16244,7 +16237,7 @@ function fnEnsureBell() {
     bell.onclick = fnOpenCenter;
     document.body.appendChild(bell);
 }
-var FN_ICONS = { info: '🔵', success: '🟢', warning: '🟠', danger: '🔴' };
+var FN_ICONS = { info: '🔵', success: '🟢', warning: '🟠', danger: '🔴', circular: '📢' };
 async function fnOpenCenter() {
     if (document.getElementById('fn-center')) return;
     var ov = fnEl('div', 'fn-ct-ov'); ov.id = 'fn-center';
@@ -16267,6 +16260,7 @@ async function fnOpenCenter() {
             it.appendChild(fnEl('div', 'fn-ct-m', n.body || ''));
             it.appendChild(fnEl('div', 'fn-ct-d', new Date(n.createdAt).toLocaleString('ar-SA')));
             if (n.url && n.url.indexOf('go=') > -1) it.onclick = function () { close(); fnGo(n); };
+            if (n.type === 'circular' && n.meta) it.onclick = function () { close(); fnCircular(n); };
             body.appendChild(it);
         });
     } catch (e) { body.textContent = 'تعذر تحميل الإشعارات.'; }
@@ -17038,6 +17032,8 @@ function buildNav() {
     if (ME.isHighCommand) items.push({ label: '⭐ القيادة العليا', fn: 'renderHighCommandPanel()' });
     if (ME.cyber && (ME.cyber.isMember || ME.cyber.isLeader)) items.push({ label: '🛡️ الأمن السيبراني', fn: 'renderCyberPanel()' });
     if (ME.media && ME.media.canOpen) items.push({ label: '📸 الهيئة الإعلامية', fn: 'renderMediaPanel()' });
+    if (ME.gs && ME.gs.canOpen) items.push({ label: '🛡️ الإدارة العامة للأمن العام' + (ME.tg && ME.tg.gsPending ? ' (' + ME.tg.gsPending + ')' : ''), fn: 'renderGsPanel()' });
+    if (ME.tg && (ME.tg.canSubmit || ME.tg.hasDecisions || ME.isHighCommand)) items.push({ label: '📨 البرقيات والقرارات' + ((ME.tg.unread + ME.tg.unreadDec + (ME.tg.hcPending || 0)) ? ' (' + (ME.tg.unread + ME.tg.unreadDec + (ME.tg.hcPending || 0)) + ')' : ''), fn: 'renderTgPage()' });
     if (ME.isViolationsOfficer) items.push({ label: '⚖️ مسؤول المخالفات', fn: 'renderViolationsOfficerPanel()' });
     if (ME.isMPReviewer) items.push({ label: '🚔 مراجعة (مخالفات • إجازات • أعذار)', fn: 'renderMPReviewPanel()' });
     if (ME.canFraud) items.push({ label: '🛡️ كشف التلاعب', fn: 'renderFraudPanel()' });
@@ -17066,6 +17062,7 @@ function renderFabs() {
     if (ME.isSeniorAdmin) fabs.push({ label: '🛡️ لوحة كبار المسؤولين', fn: 'renderAdmin()' });
     if (ME.isHighCommand) fabs.push({ label: '⭐ القيادة العليا', fn: 'renderHighCommandPanel()' });
     if (ME.cyber && (ME.cyber.isMember || ME.cyber.isLeader)) fabs.push({ label: '🛡️ الأمن السيبراني', fn: 'renderCyberPanel()' });
+    if (ME.gs && ME.gs.canOpen) fabs.push({ label: '🛡️ إدارة الأمن العام', fn: 'renderGsPanel()' });
     if (ME.media && ME.media.canOpen) fabs.push({ label: '📸 الهيئة الإعلامية', fn: 'renderMediaPanel()' });
     if (ME.isViolationsOfficer) fabs.push({ label: '⚖️ مسؤول المخالفات', fn: 'renderViolationsOfficerPanel()' });
     if (ME.isMPReviewer) fabs.push({ label: '🚔 مراجعة الشرطة العسكرية', fn: 'renderMPReviewPanel()' });
@@ -17809,6 +17806,7 @@ function renderDashboard() {
             </div>
             <div class="row" style="gap:8px;">
                 <button class="btn sm btn-checkout" onclick="flBankOpen()">🏦 بنك فلاش</button>
+                \${(ME.tg && (ME.tg.canSubmit || ME.tg.hasDecisions || ME.isHighCommand)) ? tgDashBtn() : ''}
                 \${ME.isAdmin ? '<button class="btn gray sm" onclick="renderAdmin()">لوحة الإدارة</button>' : ''}
                 \${(ME.sectorInfo && ME.sectorInfo.sector !== 'cyber' && ME.sectorInfo.sector !== 'media') ? \`<button class="btn gray sm" onclick="renderSectorPanel()">قيادة \${ME.sectorInfo.sectorLabel}</button>\` : ''}
                 <a class="btn gray sm" href="/auth/logout">خروج</a>
@@ -18951,6 +18949,7 @@ function renderSectorsBox() {
             <div id="picker-mp-deputy"></div>
             <div id="picker-mp-personnelOfficer"></div>
         </div>
+        <div id="gs-lead-box"></div>
         <div class="card">
             <h3>⭐ القيادة العليا</h3>
             <div style="color:var(--muted);font-size:12px;margin-bottom:8px;">تراجع كل طلبات الترقية والتنزيل من كل القطاعات — تقدر تضيف أكثر من شخص.</div>
@@ -18959,6 +18958,7 @@ function renderSectorsBox() {
             <div id="hc-members-list" style="margin-top:10px;">جارِ التحميل...</div>
         </div>\`;
     loadHighCommandList();
+    if (typeof gsLeadLoad === 'function') gsLeadLoad();
     flReceptionMount();
     flHideCyberPO();
 }
@@ -22241,7 +22241,7 @@ async function loadThresholds() {
     if (!box) return;
     box.innerHTML = \`<div class="card">
         <h3>نقاط الترقية بين الرتب</h3>
-        <p style="color:var(--muted);font-size:12px;margin-bottom:10px;">حدد كم نقطة يحتاجها العسكري بكل رتبة عشان يترقى للي بعدها.</p>
+        <p style="color:var(--muted);font-size:12px;margin-bottom:10px;">اكتب مجموع النقاط (تراكمي) اللي يوصله العسكري ويترقى للرتبة اللي بعدها. النقاط ما تنخصم عند الترقية وتكمل، ولازم كل رتبة تكون أكبر من اللي قبلها (مثال: 20 ثم 40 ثم 60).</p>
         \${ranks.map((r, i) => i === ranks.length - 1 ? '' : \`
             <div class="row" style="margin-bottom:8px;">
                 <span style="font-size:13px;">\${r} ——> \${ranks[i+1]}</span>
@@ -26270,6 +26270,7 @@ function flHideCyberPO() {
 
 
 ${MEDIA_CLIENT_JS}
+${GS_CLIENT_JS}
 
 init();
 </script>
@@ -27320,6 +27321,1575 @@ async function flCmdMedia() {
         ownerModalOpen('📸 هيئة الإعلام', h);
     } catch (e) { ownerModalOpen('📸 هيئة الإعلام', back + '<div style="color:#f87171;">' + spEsc(e.message) + '</div>'); }
 }
+
+`;
+
+// ======================================================================
+// 🛡️ الإدارة العامة للأمن العام + 📨 البرقيات + 📜 القرارات والتعاميم
+// الإدارة العامة مسؤولة عن: الدوريات + أمن الطرق + مكافحة المخدرات
+// ======================================================================
+const GS_SECTOR_KEYS = ["patrol", "roadSecurity", "antiDrugs"];
+const TG_IMP = { normal: "عادية", urgent: "عاجلة", critical: "عاجلة جداً" };
+const TG_STATUS = { new: "جديدة", review: "قيد المراجعة", forwarded: "مرفوعة للقيادة العليا", answered: "تم الرد", closed: "مغلقة" };
+const TG_HC_RESULT = { approved: "✅ موافقة", rejected: "❌ رفض", directive: "📌 توجيه" };
+
+const GsCounter = mongoose.model("GsCounter", new mongoose.Schema({ key: { type: String, unique: true }, n: { type: Number, default: 0 } }));
+async function gsNextNo(key) { const r = await GsCounter.findOneAndUpdate({ key }, { $inc: { n: 1 } }, { upsert: true, new: true }); return r.n; }
+const GsLog = mongoose.model("GsLog", new mongoose.Schema({ kind: String, text: String, byId: String, byName: String, refNo: Number, createdAt: { type: Date, default: Date.now } }));
+async function gsLog(kind, text, byId, byName, refNo) { try { await GsLog.create({ kind, text, byId, byName, refNo }); } catch (e) { } }
+
+const TgMsgSchema = new mongoose.Schema({
+    side: String, // sender | gs | hc | system
+    uid: String, name: String, role: String,
+    text: { type: String, default: "" },
+    audio: { type: Buffer, default: undefined },
+    audioMime: { type: String, default: null }, audioDuration: { type: Number, default: null }, audioWave: { type: String, default: null },
+    audioChannelId: { type: String, default: null }, audioMessageId: { type: String, default: null },
+    hcResult: { type: String, default: null },
+    createdAt: { type: Date, default: Date.now },
+}, { _id: false });
+const Telegram = mongoose.model("Telegram", new mongoose.Schema({
+    no: { type: Number, unique: true, index: true },
+    uid: { type: String, index: true }, name: String, rank: String, unit: String, sectorKey: String, sectorLabel: String, code: String,
+    subject: String, importance: { type: String, default: "normal" }, body: String,
+    atts: { type: [{ _id: false, name: String, data: { type: String, default: null }, channelId: { type: String, default: null }, messageId: { type: String, default: null } }], default: [] },
+    status: { type: String, default: "new", index: true },
+    handledBy: { type: String, default: null }, handledByName: { type: String, default: null },
+    fwd: { type: mongoose.Schema.Types.Mixed, default: null },
+    messages: { type: [TgMsgSchema], default: [] },
+    unreadSender: { type: Number, default: 0 }, unreadGs: { type: Number, default: 1 },
+    closedAt: { type: Date, default: null },
+}, { timestamps: true }));
+
+const GsDecision = mongoose.model("GsDecision", new mongoose.Schema({
+    no: { type: Number, default: null },
+    kind: { type: String, default: "decision" }, // decision | circular
+    title: String, body: String, importance: { type: String, default: "normal" },
+    status: { type: String, default: "incoming", index: true }, // incoming (من القيادة العليا) | issued
+    source: { type: String, default: "gs" }, // hc | gs
+    fromId: String, fromName: String,
+    targets: { type: mongoose.Schema.Types.Mixed, default: {} },
+    issuedAt: { type: Date, default: null }, issuedById: String, issuedByName: String,
+    recipients: { type: [{ _id: false, uid: String, name: String, readAt: { type: Date, default: null } }], default: [] },
+    createdAt: { type: Date, default: Date.now },
+}));
+try { Promise.resolve(GsDecision.collection.createIndex({ "recipients.uid": 1 })).catch(() => { }); } catch (e) { }
+
+function gsRoleOf(uid, settings) {
+    const g = (settings && settings.generalSecurity) || {};
+    const isCommander = !!uid && g.commanderId === uid, isDeputy = !!uid && g.deputyId === uid;
+    const isMember = !!uid && !!(g.members || []).some(m => m.id === uid);
+    const senior = isSeniorAdmin(uid);
+    const isGS = isCommander || isDeputy || isMember;
+    return { isGS, isCommander, isDeputy, isMember, isLeader: isCommander || isDeputy, senior, canOpen: isGS || senior };
+}
+function gsIds(settings) {
+    const g = (settings && settings.generalSecurity) || {};
+    return Array.from(new Set([g.commanderId, g.deputyId].concat((g.members || []).map(m => m.id)).filter(Boolean)));
+}
+function hcIds(settings) { return Array.from(new Set((settings.highCommand || []).map(m => m.id).filter(Boolean))); }
+function tgIsHC(uid, settings) { return !!uid && (isHighCommand(uid, settings) || isOwnerUid(uid)); }
+function tgDateAr(d) { try { return new Date(d).toLocaleString("ar-SA", { timeZone: "Asia/Riyadh", dateStyle: "long", timeStyle: "short" }); } catch (e) { return ""; } }
+function gsRoleLabel(r) { return r.isCommander ? "قائد الأمن العام" : r.isDeputy ? "نائب قائد الأمن العام" : r.isMember ? "إدارة الأمن العام" : "كبار المسؤولين"; }
+
+async function tgSenderInfo(uid) {
+    const [acc, p] = await Promise.all([
+        Account.findOne({ uid }, { sector: 1, isOfficer: 1, fullName: 1 }).lean(),
+        Personnel.findOne({ discord: uid }, { registeredName: 1, rank: 1, unit: 1, cardNumber: 1, sector: 1 }).lean(),
+    ]);
+    const sectorKey = (acc && acc.sector) || (p && p.sector) || null;
+    const military = !!(sectorKey && CONFIG.SECTORS[sectorKey] && sectorKey !== "media");
+    const canSubmit = !!(p && p.registeredName && (military || (acc && acc.isOfficer)));
+    return {
+        canSubmit, reason: canSubmit ? null : "البرقيات لأفراد القطاعات العسكرية والضباط فقط",
+        sectorKey, sectorLabel: military ? CONFIG.SECTORS[sectorKey] : (acc && acc.isOfficer ? "سلك الضباط" : "-"),
+        name: (p && p.registeredName) || (acc && acc.fullName) || uid, rank: (p && p.rank) || "-", unit: (p && p.unit) || "-", code: (p && p.cardNumber) || "-",
+    };
+}
+async function tgMeBadge(uid, settings) {
+    const out = { canSubmit: false, unread: 0, hasDecisions: false, unreadDec: 0, gsPending: 0, hcPending: 0 };
+    try {
+        const info = await tgSenderInfo(uid);
+        out.canSubmit = info.canSubmit;
+        const gs = gsRoleOf(uid, settings);
+        const [u, dAny, dUnread, gsP, hcP, prP] = await Promise.all([
+            Telegram.countDocuments({ uid, unreadSender: { $gt: 0 } }),
+            GsDecision.exists({ status: "issued", "recipients.uid": uid }),
+            GsDecision.countDocuments({ status: "issued", recipients: { $elemMatch: { uid, readAt: null } } }),
+            gs.canOpen ? Telegram.countDocuments({ unreadGs: { $gt: 0 }, status: { $ne: "closed" } }) : 0,
+            tgIsHC(uid, settings) ? Telegram.countDocuments({ status: "forwarded" }) : 0,
+            gs.isLeader ? GsPointsReq.countDocuments({ status: "pending" }) : 0,
+        ]);
+        out.unread = u; out.hasDecisions = !!dAny; out.unreadDec = dUnread; out.gsPending = gsP + prP; out.hcPending = hcP;
+    } catch (e) { }
+    return out;
+}
+
+function tgOfficialText(t) {
+    return "بسم الله الرحمن الرحيم\n\nإلى سعادة قيادة الإدارة العامة للأمن العام المحترمين،\n\nالسلام عليكم ورحمة الله وبركاته، وبعد:\n\nنرفع إلى سعادتكم هذه البرقية بشأن (" + t.subject + ")، وتفاصيلها كالتالي:\n\n" + t.body + "\n\nآملين منكم الاطلاع على مضمونها ودراستها، واتخاذ ما ترونه مناسبًا حيالها وفق الصلاحيات والأنظمة المعمول بها.\n\nوتفضلوا بقبول فائق الاحترام والتقدير.";
+}
+function tgFwdOfficialText(t) {
+    const f = t.fwd || {};
+    return "بسم الله الرحمن الرحيم\n\nإلى سعادة القيادة العليا المحترمين،\n\nالسلام عليكم ورحمة الله وبركاته، وبعد:\n\nنرفع إلى سعادتكم برقية واردة إلى الإدارة العامة للأمن العام من (" + t.name + " — " + t.rank + " — " + t.sectorLabel + ") بشأن (" + (f.subject || t.subject) + ")، وقد اطلعت عليها الإدارة العامة ونصها الأصلي مرفق أدناه.\n\n" + (f.body ? "ملخص الإدارة العامة:\n" + f.body + "\n\n" : "") + "توصية الإدارة العامة:\n" + (f.recommendation || "-") + "\n\nآملين منكم الاطلاع على مضمونها ودراستها، واتخاذ ما ترونه مناسبًا حيالها وفق الصلاحيات والأنظمة المعمول بها.\n\nوتفضلوا بقبول فائق الاحترام والتقدير.";
+}
+function gsDecisionOfficial(d) {
+    const kindL = d.kind === "circular" ? "تعميم" : "قرار";
+    return "الإدارة العامة للأمن العام\n" + kindL + " رقم (" + (d.no || "-") + ")\nالتاريخ: " + tgDateAr(d.issuedAt || d.createdAt) + "\nالموضوع: " + d.title + "\n\nبسم الله الرحمن الرحيم\n\n" + d.body + "\n\n" + (d.source === "hc" ? "صادر بتوجيه من القيادة العليا.\n\n" : "") + "الإدارة العامة للأمن العام" + (d.issuedByName ? "\n" + d.issuedByName : "");
+}
+function tgRow(t) {
+    return { id: String(t._id), no: t.no, name: t.name, rank: t.rank, sectorLabel: t.sectorLabel, subject: t.subject, importance: t.importance, impLabel: TG_IMP[t.importance] || TG_IMP.normal, status: t.status, statusLabel: TG_STATUS[t.status] || t.status, createdAt: t.createdAt, updatedAt: t.updatedAt, unreadSender: t.unreadSender || 0, unreadGs: t.unreadGs || 0, handledByName: t.handledByName || null };
+}
+function tgView(t, role) {
+    const f = t.fwd || null;
+    return {
+        id: String(t._id), no: t.no, name: t.name, rank: t.rank, unit: t.unit, sectorLabel: t.sectorLabel, code: t.code,
+        subject: t.subject, importance: t.importance, impLabel: TG_IMP[t.importance] || TG_IMP.normal, body: t.body,
+        status: t.status, statusLabel: TG_STATUS[t.status] || t.status, handledByName: t.handledByName || null,
+        createdAt: t.createdAt, closedAt: t.closedAt || null,
+        atts: (t.atts || []).map((a, i) => ({ i, name: a.name })),
+        official: tgOfficialText(t),
+        fwd: f ? (role === "owner" ? { at: f.at } : { at: f.at, byName: f.byName, subject: f.subject, importance: f.importance, impLabel: TG_IMP[f.importance] || TG_IMP.normal, body: f.body, recommendation: f.recommendation, atts: (f.atts || []).map((a, i) => ({ i, name: a.name })) }) : null,
+        fwdOfficial: f && role !== "owner" ? tgFwdOfficialText(t) : null,
+        messages: (t.messages || []).map((m, i) => ({ i, side: m.side, name: m.name, role: m.role, text: m.text, hasAudio: !!(m.audioDuration || m.audioChannelId), audioDuration: m.audioDuration || null, hcResult: m.hcResult || null, hcLabel: m.hcResult ? TG_HC_RESULT[m.hcResult] : null, at: m.createdAt })),
+    };
+}
+async function tgSaveAtts(arr) {
+    const out = [];
+    for (const raw of (Array.isArray(arr) ? arr : []).slice(0, 4)) {
+        const s = typeof raw === "string" ? raw : "";
+        if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/.test(s) || s.length > 2500000) continue;
+        const up = await discordSaveImage(s, "telegram").catch(() => null);
+        out.push(up ? { name: "مرفق " + (out.length + 1), channelId: up.channelId, messageId: up.messageId } : { name: "مرفق " + (out.length + 1), data: s });
+    }
+    return out;
+}
+async function tgLoad(req, res, withAudio) {
+    const id = req.params.id;
+    if (!mongoose.Types.ObjectId.isValid(id)) { res.status(404).json({ error: "البرقية غير موجودة" }); return null; }
+    const q = Telegram.findById(id);
+    if (!withAudio) q.select("-messages.audio");
+    const t = await q.lean();
+    if (!t) { res.status(404).json({ error: "البرقية غير موجودة" }); return null; }
+    const st = await getSettings(), uid = req.user.id, gs = gsRoleOf(uid, st);
+    let role = null;
+    if (t.uid === uid) role = "owner"; else if (gs.canOpen) role = "gs"; else if (tgIsHC(uid, st) && t.fwd) role = "hc";
+    if (!role) { res.status(403).json({ error: "ما عندك صلاحية على هذي البرقية" }); return null; }
+    return { t, role, st, gs };
+}
+async function tgBuildMsg(b, side, uid, name, roleLabel) {
+    const text = String(b.text || "").trim().slice(0, 2000);
+    const au = supportCleanAudio(b);
+    if (!text && !au) return { error: "اكتب رسالة أو سجّل صوت" };
+    const msg = { side, uid, name, role: roleLabel, text, createdAt: new Date() };
+    if (au) Object.assign(msg, await supportAudioFields(au));
+    return { msg };
+}
+function gsAuth(req, res, next) {
+    if (!req.isAuthenticated || !req.isAuthenticated()) return res.status(401).json({ error: "غير مسجّل دخول" });
+    getSettings().then(st => {
+        const r = gsRoleOf(req.user.id, st);
+        if (!r.canOpen) return res.status(403).json({ error: "هذي الصفحة للإدارة العامة للأمن العام فقط" });
+        req.gs = r; req.settings = st; next();
+    }).catch(() => res.status(500).json({ error: "تعذر التحقق من الصلاحية" }));
+}
+
+// ───────── البرقيات: للعسكري ─────────
+app.get("/api/tg/me", ensureAuth, async (req, res) => {
+    try {
+        const st = await getSettings(), info = await tgSenderInfo(req.user.id);
+        const mine = await Telegram.find({ uid: req.user.id }, { messages: 0, atts: 0, fwd: 0, body: 0 }).sort({ createdAt: -1 }).limit(60).lean();
+        res.json({ canSubmit: info.canSubmit, reason: info.reason, me: { name: info.name, rank: info.rank, sectorLabel: info.sectorLabel, code: info.code }, isGS: gsRoleOf(req.user.id, st).canOpen, isHC: tgIsHC(req.user.id, st), mine: mine.map(tgRow) });
+    } catch (e) { res.status(500).json({ error: "تعذر التحميل" }); }
+});
+app.post("/api/tg/submit", ensureAuth, async (req, res) => {
+    try {
+        const info = await tgSenderInfo(req.user.id);
+        if (!info.canSubmit) return res.status(403).json({ error: info.reason });
+        const b = req.body || {};
+        const subject = String(b.subject || "").trim().slice(0, 120);
+        const body = String(b.body || "").trim().slice(0, 4000);
+        const importance = TG_IMP[b.importance] ? b.importance : "normal";
+        if (subject.length < 3) return res.status(400).json({ error: "اكتب موضوع البرقية" });
+        if (body.length < 10) return res.status(400).json({ error: "اكتب تفاصيل البرقية (10 أحرف على الأقل)" });
+        if (b.oath !== true) return res.status(400).json({ error: "لازم تعتمد البرقية وتقرّ بصحة ما ورد فيها" });
+        const recent = await Telegram.countDocuments({ uid: req.user.id, createdAt: { $gte: new Date(Date.now() - 3600000) } });
+        if (recent >= 5) return res.status(429).json({ error: "رفعت برقيات كثيرة، انتظر شوي" });
+        const atts = await tgSaveAtts(b.atts);
+        const no = await gsNextNo("telegram");
+        const t = await Telegram.create({ no, uid: req.user.id, name: info.name, rank: info.rank, unit: info.unit, sectorKey: info.sectorKey, sectorLabel: info.sectorLabel, code: info.code, subject, importance, body, atts, status: "new", unreadGs: 1 });
+        const st = await getSettings();
+        flNotifyMany(gsIds(st), { title: CONFIG.SITE_NAME, body: "📨 برقية جديدة رقم " + no + " (" + TG_IMP[importance] + ") من " + info.name + " — " + subject, tag: "tg-new-" + no, ttl: 86400 }).catch(() => { });
+        await gsLog("telegram", "رفع برقية رقم " + no + " — " + subject, req.user.id, info.name, no);
+        res.json({ ok: true, id: String(t._id), no });
+    } catch (e) { console.error("❌ /api/tg/submit:", e.message); res.status(500).json({ error: "تعذر رفع البرقية" }); }
+});
+app.get("/api/tg/decisions/mine", ensureAuth, async (req, res) => {
+    try {
+        const uid = req.user.id;
+        const list = await GsDecision.find({ status: "issued", "recipients.uid": uid }, { recipients: { $elemMatch: { uid } }, no: 1, kind: 1, title: 1, body: 1, source: 1, issuedAt: 1, issuedByName: 1, createdAt: 1 }).sort({ issuedAt: -1 }).limit(60).lean();
+        res.json({ list: list.map(d => ({ id: String(d._id), no: d.no, kind: d.kind, title: d.title, official: gsDecisionOfficial(d), issuedAt: d.issuedAt, readAt: (d.recipients && d.recipients[0] && d.recipients[0].readAt) || null })) });
+    } catch (e) { res.status(500).json({ error: "تعذر التحميل" }); }
+});
+app.post("/api/tg/decisions/:id/read", ensureAuth, async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ error: "غير موجود" });
+    await GsDecision.updateOne({ _id: req.params.id }, { $set: { "recipients.$[r].readAt": new Date() } }, { arrayFilters: [{ "r.uid": req.user.id, "r.readAt": null }] });
+    res.json({ ok: true });
+});
+// ───────── القيادة العليا ─────────
+app.get("/api/tg/hc/list", ensureAuth, async (req, res) => {
+    const st = await getSettings();
+    if (!tgIsHC(req.user.id, st)) return res.status(403).json({ error: "للقيادة العليا فقط" });
+    const list = await Telegram.find({ fwd: { $ne: null } }, { messages: 0, atts: 0, body: 0 }).sort({ updatedAt: -1 }).limit(80).lean();
+    res.json({ list: list.map(t => Object.assign(tgRow(t), { fwdAt: t.fwd && t.fwd.at })) });
+});
+app.post("/api/tg/hc/decisions", ensureAuth, async (req, res) => {
+    const st = await getSettings();
+    if (!tgIsHC(req.user.id, st)) return res.status(403).json({ error: "للقيادة العليا فقط" });
+    const title = String((req.body || {}).title || "").trim().slice(0, 120), body = String((req.body || {}).body || "").trim().slice(0, 4000);
+    if (title.length < 3 || body.length < 5) return res.status(400).json({ error: "اكتب عنوان القرار ونصه" });
+    const name = await mediaName(req.user.id);
+    const d = await GsDecision.create({ kind: (req.body || {}).kind === "circular" ? "circular" : "decision", title, body, status: "incoming", source: "hc", fromId: req.user.id, fromName: name });
+    flNotifyMany(gsIds(st), { title: CONFIG.SITE_NAME, body: "⭐ قرار جديد من القيادة العليا بانتظار إصداره: " + title, tag: "gs-dec-in-" + d._id, ttl: 86400 }).catch(() => { });
+    await gsLog("decision", "قرار وارد من القيادة العليا: " + title, req.user.id, name);
+    res.json({ ok: true });
+});
+app.post("/api/tg/:id/hc-reply", ensureAuth, async (req, res) => {
+    try {
+        const L = await tgLoad(req, res, false); if (!L) return;
+        if (L.role !== "hc") return res.status(403).json({ error: "الرد للقيادة العليا فقط" });
+        if (!["forwarded", "answered"].includes(L.t.status)) return res.status(400).json({ error: "هذي البرقية مو بانتظار رد" });
+        const b = req.body || {};
+        if (!TG_HC_RESULT[b.result]) return res.status(400).json({ error: "حدد نوع الرد (موافقة / رفض / توجيه)" });
+        const name = await mediaName(req.user.id);
+        const r = await tgBuildMsg(b, "hc", req.user.id, name, "القيادة العليا");
+        if (r.error) return res.status(400).json({ error: r.error });
+        r.msg.hcResult = b.result;
+        await Telegram.updateOne({ _id: L.t._id }, { $push: { messages: r.msg }, $set: { status: "answered" }, $inc: { unreadGs: 1, unreadSender: 1 } });
+        flNotifyMany(gsIds(L.st).concat([L.t.uid]), { title: CONFIG.SITE_NAME, body: "⭐ رد القيادة العليا على البرقية رقم " + L.t.no + ": " + TG_HC_RESULT[b.result], tag: "tg-hc-" + L.t.no, ttl: 86400 }).catch(() => { });
+        await gsLog("telegram", "رد القيادة العليا على برقية رقم " + L.t.no + " — " + TG_HC_RESULT[b.result], req.user.id, name, L.t.no);
+        res.json({ ok: true });
+    } catch (e) { console.error("❌ hc-reply:", e.message); res.status(500).json({ error: "تعذر إرسال الرد" }); }
+});
+// ───────── تفاصيل البرقية + المحادثة (عسكري / إدارة / قيادة عليا) ─────────
+app.get("/api/tg/:id", ensureAuth, async (req, res) => {
+    const L = await tgLoad(req, res, false); if (!L) return;
+    if (L.role === "owner") await Telegram.updateOne({ _id: L.t._id }, { $set: { unreadSender: 0 } });
+    if (L.role === "gs") await Telegram.updateOne({ _id: L.t._id }, { $set: { unreadGs: 0 } });
+    res.json({ tg: tgView(L.t, L.role), role: L.role });
+});
+app.post("/api/tg/:id/message", ensureAuth, async (req, res) => {
+    try {
+        const L = await tgLoad(req, res, false); if (!L) return;
+        if (L.role === "hc") return res.status(403).json({ error: "رد القيادة العليا من زر الرد الرسمي" });
+        if (L.t.status === "closed") return res.status(400).json({ error: "البرقية مغلقة" });
+        const b = req.body || {};
+        if (L.role === "owner") {
+            const r = await tgBuildMsg(b, "sender", req.user.id, L.t.name, "مقدم البرقية");
+            if (r.error) return res.status(400).json({ error: r.error });
+            const set = L.t.status === "answered" ? { status: "review" } : {};
+            await Telegram.updateOne({ _id: L.t._id }, { $push: { messages: r.msg }, $set: set, $inc: { unreadGs: 1 } });
+            flNotifyMany(gsIds(L.st), { title: CONFIG.SITE_NAME, body: "💬 رسالة جديدة على البرقية رقم " + L.t.no + " من " + L.t.name, tag: "tg-msg-" + L.t.no, ttl: 86400 }).catch(() => { });
+        } else {
+            const name = await mediaName(req.user.id);
+            const r = await tgBuildMsg(b, "gs", req.user.id, name, gsRoleLabel(L.gs));
+            if (r.error) return res.status(400).json({ error: r.error });
+            const set = { handledBy: req.user.id, handledByName: name };
+            if (L.t.status === "new") set.status = "review";
+            if (b.finish === "answered" && L.t.status !== "forwarded") set.status = "answered";
+            if (b.finish === "closed") { set.status = "closed"; set.closedAt = new Date(); }
+            await Telegram.updateOne({ _id: L.t._id }, { $push: { messages: r.msg }, $set: set, $inc: { unreadSender: 1 } });
+            pushUid(L.t.uid, { title: CONFIG.SITE_NAME, body: "📨 رد جديد على برقيتك رقم " + L.t.no + " من " + gsRoleLabel(L.gs), tag: "tg-reply-" + L.t.no, ttl: 86400 }).catch(() => { });
+            await gsLog("telegram", "رد على برقية رقم " + L.t.no, req.user.id, name, L.t.no);
+        }
+        res.json({ ok: true });
+    } catch (e) { console.error("❌ tg message:", e.message); res.status(500).json({ error: "تعذر الإرسال" }); }
+});
+app.get("/api/tg/:id/audio/:i", ensureAuth, async (req, res) => {
+    const L = await tgLoad(req, res, true); if (!L) return;
+    const m = (L.t.messages || [])[parseInt(req.params.i, 10)];
+    if (!m) return res.status(404).end();
+    if (!(m.audio && (m.audio.length || (m.audio.buffer && m.audio.buffer.length))) && m.audioChannelId && m.audioMessageId) {
+        try { const u = await discordImageUrl(m.audioChannelId, m.audioMessageId, "tgv:" + L.t._id + ":" + req.params.i); if (u) return res.redirect(u); } catch (e) { }
+        return res.status(503).end();
+    }
+    if (!m.audio) return res.status(404).end();
+    const buf = Buffer.from(m.audio.buffer ? m.audio.buffer : m.audio);
+    res.set({ "Content-Type": m.audioMime || "audio/webm", "Cache-Control": "private, max-age=3600", "Content-Length": buf.length });
+    res.end(buf);
+});
+app.get("/api/tg/:id/att/:i", ensureAuth, async (req, res) => {
+    const L = await tgLoad(req, res, false); if (!L) return;
+    const fromFwd = req.query.src === "fwd";
+    if (fromFwd && L.role === "owner") return res.status(403).end();
+    const arr = fromFwd ? ((L.t.fwd && L.t.fwd.atts) || []) : (L.t.atts || []);
+    const a = arr[parseInt(req.params.i, 10)];
+    if (!a) return res.status(404).end();
+    if (a.channelId && a.messageId) {
+        try { const u = await discordImageUrl(a.channelId, a.messageId, "tga:" + L.t._id + (fromFwd ? "f" : "") + req.params.i); if (u) return res.redirect(u); } catch (e) { }
+        return res.status(503).end();
+    }
+    const m = /^data:(image\/[a-z+]+);base64,(.+)$/s.exec(a.data || "");
+    if (!m) return res.status(404).end();
+    res.set("Content-Type", m[1]); res.set("Cache-Control", "private, max-age=300");
+    res.end(Buffer.from(m[2], "base64"));
+});
+
+// ───────── لوحة الإدارة العامة للأمن العام ─────────
+app.get("/api/gs/overview", gsAuth, async (req, res) => {
+    try {
+        const st = req.settings, dayStart = attDayStart(new Date()).getTime();
+        const sectors = [];
+        for (const k of GS_SECTOR_KEYS) {
+            const ids = (await getSectorMemberIds(k)) || [];
+            const sl = secLead(st, k) || {};
+            const has = ids.length > 0;
+            const [inNow, absent, pv, pr, pl, al] = await Promise.all([
+                has ? AttStatus.countDocuments({ uid: { $in: ids }, status: "in" }) : 0,
+                RecRow.countDocuments({ dayKey: dayStart, kind: "absent", sectorKey: k, removedAt: null }),
+                has ? Violation.countDocuments({ reporterDiscord: { $in: ids }, status: "pending", kind: { $ne: "report" } }) : 0,
+                has ? Violation.countDocuments({ reporterDiscord: { $in: ids }, status: "pending", kind: "report" }) : 0,
+                LeaveRequest.countDocuments({ sector: k, status: "pending" }),
+                LeaveRequest.countDocuments({ sector: k, status: "approved" }),
+            ]);
+            sectors.push({ key: k, label: CONFIG.SECTORS[k], members: ids.length, inNow, absent, pendingViolations: pv, pendingReports: pr, pendingLeaves: pl, activeLeaves: al, lead: { commander: sl.commanderName || null, deputy: sl.deputyName || null, personnelOfficer: sl.personnelOfficerName || null } });
+        }
+        const sum = f => sectors.reduce((a, s) => a + (s[f] || 0), 0);
+        const [tgNew, tgReview, tgFwd, tgAns, decIssued, decIncoming] = await Promise.all([
+            Telegram.countDocuments({ status: "new" }), Telegram.countDocuments({ status: "review" }), Telegram.countDocuments({ status: "forwarded" }), Telegram.countDocuments({ status: "answered" }),
+            GsDecision.countDocuments({ status: "issued" }), GsDecision.countDocuments({ status: "incoming" }),
+        ]);
+        const g = st.generalSecurity || {};
+        res.json({
+            role: req.gs, sectors,
+            totals: { members: sum("members"), inNow: sum("inNow"), absent: sum("absent"), pendingViolations: sum("pendingViolations"), pendingReports: sum("pendingReports"), pendingLeaves: sum("pendingLeaves"), activeLeaves: sum("activeLeaves") },
+            telegrams: { new: tgNew, review: tgReview, forwarded: tgFwd, answered: tgAns },
+            decisions: { issued: decIssued, incoming: decIncoming },
+            gsLead: { commander: g.commanderName || null, deputy: g.deputyName || null, members: (g.members || []).map(m => m.name) },
+            sectorsAll: Object.keys(CONFIG.SECTORS).filter(k => k !== "media").map(k => ({ key: k, label: CONFIG.SECTORS[k] })),
+        });
+    } catch (e) { console.error("❌ gs overview:", e.message); res.status(500).json({ error: "تعذر تحميل النظرة العامة" }); }
+});
+app.get("/api/gs/telegrams", gsAuth, async (req, res) => {
+    const status = String(req.query.status || "");
+    const cond = TG_STATUS[status] ? { status } : {};
+    const list = await Telegram.find(cond, { messages: 0, atts: 0, fwd: 0, body: 0 }).sort({ updatedAt: -1 }).limit(100).lean();
+    res.json({ list: list.map(tgRow) });
+});
+app.post("/api/gs/telegrams/:id/status", gsAuth, async (req, res) => {
+    const L = await tgLoad(req, res, false); if (!L) return;
+    const status = String((req.body || {}).status || "");
+    if (!["review", "closed"].includes(status)) return res.status(400).json({ error: "حالة غير صحيحة" });
+    const name = await mediaName(req.user.id);
+    const set = { status, handledBy: req.user.id, handledByName: name };
+    if (status === "closed") set.closedAt = new Date();
+    await Telegram.updateOne({ _id: L.t._id }, { $set: set, $push: { messages: { side: "system", name, role: gsRoleLabel(req.gs), text: status === "closed" ? "تم إغلاق البرقية" : "البرقية قيد المراجعة لدى الإدارة العامة", createdAt: new Date() } }, $inc: { unreadSender: 1 } });
+    pushUid(L.t.uid, { title: CONFIG.SITE_NAME, body: status === "closed" ? "📨 تم إغلاق برقيتك رقم " + L.t.no : "📨 برقيتك رقم " + L.t.no + " قيد المراجعة", tag: "tg-st-" + L.t.no, ttl: 86400 }).catch(() => { });
+    await gsLog("telegram", (status === "closed" ? "إغلاق" : "استلام") + " برقية رقم " + L.t.no, req.user.id, name, L.t.no);
+    res.json({ ok: true });
+});
+app.post("/api/gs/telegrams/:id/forward", gsAuth, async (req, res) => {
+    try {
+        const L = await tgLoad(req, res, false); if (!L) return;
+        if (L.t.status === "forwarded") return res.status(400).json({ error: "سبق رفعها للقيادة العليا وبانتظار الرد" });
+        if (L.t.status === "closed") return res.status(400).json({ error: "البرقية مغلقة" });
+        const b = req.body || {};
+        const subject = String(b.subject || "").trim().slice(0, 120) || L.t.subject;
+        const importance = TG_IMP[b.importance] ? b.importance : L.t.importance;
+        const summary = String(b.body || "").trim().slice(0, 3000);
+        const recommendation = String(b.recommendation || "").trim().slice(0, 2000);
+        if (recommendation.length < 3) return res.status(400).json({ error: "اكتب توصية الإدارة العامة" });
+        if (!hcIds(L.st).length) return res.status(400).json({ error: "ما فيه أعضاء معيّنين بالقيادة العليا" });
+        const name = await mediaName(req.user.id);
+        const atts = await tgSaveAtts(b.atts);
+        const fwd = { at: new Date(), byId: req.user.id, byName: name, byRole: gsRoleLabel(req.gs), subject, importance, body: summary, recommendation, atts };
+        await Telegram.updateOne({ _id: L.t._id }, { $set: { fwd, status: "forwarded", handledBy: req.user.id, handledByName: name }, $push: { messages: { side: "system", name, role: gsRoleLabel(req.gs), text: "تم رفع البرقية للقيادة العليا", createdAt: new Date() } }, $inc: { unreadSender: 1 } });
+        flNotifyMany(hcIds(L.st), { title: CONFIG.SITE_NAME, body: "📨 برقية مرفوعة من الإدارة العامة للأمن العام (" + TG_IMP[importance] + ") — " + subject, tag: "tg-fwd-" + L.t.no, ttl: 86400 * 2 }).catch(() => { });
+        pushUid(L.t.uid, { title: CONFIG.SITE_NAME, body: "📨 تم رفع برقيتك رقم " + L.t.no + " للقيادة العليا", tag: "tg-fwd-u-" + L.t.no, ttl: 86400 }).catch(() => { });
+        await gsLog("telegram", "رفع برقية رقم " + L.t.no + " للقيادة العليا — " + subject, req.user.id, name, L.t.no);
+        res.json({ ok: true });
+    } catch (e) { console.error("❌ tg forward:", e.message); res.status(500).json({ error: "تعذر الرفع" }); }
+});
+async function gsResolveRecipients(t) {
+    const set = new Set();
+    const nonMedia = Object.keys(CONFIG.SECTORS).filter(k => k !== "media");
+    const sectors = t.all ? nonMedia : (Array.isArray(t.sectors) ? t.sectors : []).filter(k => nonMedia.includes(k));
+    if (sectors.length) (await Account.find({ status: "approved", sector: { $in: sectors } }, { uid: 1 }).lean()).forEach(a => set.add(a.uid));
+    if (t.all || t.officers) (await Account.find({ status: "approved", isOfficer: true }, { uid: 1 }).lean()).forEach(a => set.add(a.uid));
+    (Array.isArray(t.uids) ? t.uids : []).slice(0, 200).forEach(u => { if (u) set.add(String(u)); });
+    return Array.from(set).slice(0, 3000);
+}
+app.get("/api/gs/decisions", gsAuth, async (req, res) => {
+    const list = await GsDecision.aggregate([
+        { $sort: { createdAt: -1 } }, { $limit: 80 },
+        { $project: { no: 1, kind: 1, title: 1, body: 1, status: 1, source: 1, fromName: 1, issuedAt: 1, issuedByName: 1, createdAt: 1, targets: 1, total: { $size: { $ifNull: ["$recipients", []] } }, read: { $size: { $filter: { input: { $ifNull: ["$recipients", []] }, as: "r", cond: { $ne: ["$$r.readAt", null] } } } } } },
+    ]);
+    res.json({ list: list.map(d => Object.assign({}, d, { id: String(d._id), _id: undefined })) });
+});
+app.get("/api/gs/decisions/:id/readers", gsAuth, async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ error: "غير موجود" });
+    const d = await GsDecision.findById(req.params.id, { recipients: 1, title: 1, no: 1 }).lean();
+    if (!d) return res.status(404).json({ error: "غير موجود" });
+    const rec = d.recipients || [];
+    res.json({ title: d.title, no: d.no, read: rec.filter(r => r.readAt).map(r => ({ name: r.name, at: r.readAt })), unread: rec.filter(r => !r.readAt).map(r => ({ name: r.name })) });
+});
+app.post("/api/gs/decisions/issue", gsAuth, async (req, res) => {
+    try {
+        const b = req.body || {};
+        const kind = b.kind === "circular" ? "circular" : "decision";
+        const title = String(b.title || "").trim().slice(0, 120), body = String(b.body || "").trim().slice(0, 4000);
+        if (title.length < 3 || body.length < 5) return res.status(400).json({ error: "اكتب عنوان ونص القرار" });
+        const targets = { all: !!(b.targets && b.targets.all), sectors: (b.targets && b.targets.sectors) || [], officers: !!(b.targets && b.targets.officers), uids: (b.targets && b.targets.uids) || [] };
+        const uids = await gsResolveRecipients(targets);
+        if (!uids.length) return res.status(400).json({ error: "حدد جهة أو أشخاص يوصلهم القرار" });
+        const names = await mediaNames(uids);
+        const recipients = uids.map(u => ({ uid: u, name: names[u] || u, readAt: null }));
+        const name = await mediaName(req.user.id);
+        const no = await gsNextNo("decision");
+        let d = null, source = "gs";
+        if (b.incomingId && mongoose.Types.ObjectId.isValid(b.incomingId)) {
+            d = await GsDecision.findOneAndUpdate({ _id: b.incomingId, status: "incoming" }, { $set: { kind, title, body, targets, no, status: "issued", issuedAt: new Date(), issuedById: req.user.id, issuedByName: name, recipients } }, { new: true });
+            if (d) source = d.source;
+        }
+        if (!d) d = await GsDecision.create({ no, kind, title, body, status: "issued", source, fromId: req.user.id, fromName: name, targets, issuedAt: new Date(), issuedById: req.user.id, issuedByName: name, recipients });
+        if (kind === "circular" && req.gs && req.gs.isCommander) {
+            const meta = { id: String(d._id), no, title, body, from: name, at: new Date().toISOString() };
+            flNotifyMany(uids, { title: CONFIG.SITE_NAME, body: "📢 تعميم جديد من قائد الأمن العام: " + title, tag: "gs-circ-" + d._id, level: "circular", label: "📢 تعميم من قائد الأمن العام", meta, urgent: true, ttl: 86400 * 3 }).catch(() => { });
+        } else {
+            flNotifyMany(uids, { title: CONFIG.SITE_NAME, body: "📜 " + (kind === "circular" ? "تعميم" : "قرار") + " جديد من الإدارة العامة للأمن العام: " + title, tag: "gs-dec-" + d._id, ttl: 86400 * 3 }).catch(() => { });
+        }
+        await gsLog("decision", "إصدار " + (kind === "circular" ? "تعميم" : "قرار") + " رقم " + no + " — " + title + " (" + uids.length + " مستلم)", req.user.id, name, no);
+        res.json({ ok: true, no, recipients: uids.length });
+    } catch (e) { console.error("❌ gs issue:", e.message); res.status(500).json({ error: "تعذر إصدار القرار" }); }
+});
+app.delete("/api/gs/decisions/:id", gsAuth, async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ error: "غير موجود" });
+    const r = await GsDecision.deleteOne({ _id: req.params.id, status: "incoming" });
+    res.json({ ok: !!(r.deletedCount) });
+});
+app.get("/api/gs/find", gsAuth, async (req, res) => {
+    const q = String(req.query.q || "").trim().slice(0, 40);
+    if (!q) return res.json({ list: [] });
+    const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const list = await Personnel.find({ registeredName: re }, { discord: 1, registeredName: 1, rank: 1, unit: 1 }).limit(15).lean();
+    res.json({ list: list.map(p => ({ id: p.discord, name: p.registeredName, rank: p.rank, unit: p.unit })) });
+});
+app.get("/api/gs/people", gsAuth, async (req, res) => {
+    const q = String(req.query.q || "").trim().slice(0, 40);
+    const accs = await Account.find({ status: "approved", sector: { $in: GS_SECTOR_KEYS } }, { uid: 1, sector: 1 }).lean();
+    const secOf = {}; accs.forEach(a => { secOf[a.uid] = a.sector; });
+    const ids = Object.keys(secOf);
+    if (!ids.length) return res.json({ list: [] });
+    const cond = { discord: { $in: ids } };
+    if (q) { const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"); cond.$or = [{ registeredName: re }, { unit: re }, { discordTag: re }, { cardNumber: re }]; }
+    const list = await Personnel.find(cond, { registeredName: 1, rank: 1, unit: 1, points: 1, leaveBalance: 1, warnings: 1, isBlocked: 1, cardNumber: 1, discord: 1 }).sort({ points: -1 }).limit(40).lean();
+    const at = await AttStatus.find({ uid: { $in: list.map(p => p.discord) } }, { uid: 1, status: 1 }).lean();
+    const inSet = new Set(at.filter(a => a.status === "in").map(a => a.uid));
+    res.json({ list: list.map(p => ({ id: p.discord, name: p.registeredName, rank: p.rank, unit: p.unit, sector: CONFIG.SECTORS[secOf[p.discord]] || "-", points: p.points || 0, leave: p.leaveBalance == null ? null : p.leaveBalance, warns: (p.warnings || []).length, blocked: !!p.isBlocked, card: p.cardNumber || "-", inNow: inSet.has(p.discord) })) });
+});
+app.get("/api/gs/top", gsAuth, async (req, res) => {
+    const out = [];
+    for (const k of GS_SECTOR_KEYS) {
+        const ids = (await getSectorMemberIds(k)) || [];
+        const list = ids.length ? await Personnel.find({ discord: { $in: ids } }, { registeredName: 1, rank: 1, unit: 1, points: 1 }).sort({ points: -1 }).limit(5).lean() : [];
+        out.push({ key: k, label: CONFIG.SECTORS[k], list: list.map(p => ({ name: p.registeredName || "-", rank: p.rank, unit: p.unit, points: p.points || 0 })) });
+    }
+    res.json({ sectors: out });
+});
+app.get("/api/gs/log", gsAuth, async (req, res) => {
+    const list = await GsLog.find().sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ list: list.map(l => ({ kind: l.kind, text: l.text, by: l.byName, at: l.createdAt })) });
+});
+
+const GsPointsReq = mongoose.model("GsPointsReq", new mongoose.Schema({
+    no: { type: Number, index: true },
+    kind: { type: String, default: "points" },
+    targetUid: { type: String, index: true },
+    targetName: String, targetRank: String, targetUnit: String, targetSector: String,
+    delta: { type: Number, default: 0 },
+    toRank: { type: String, default: null },
+    reason: String,
+    status: { type: String, default: "pending", index: true },
+    byId: { type: String, index: true }, byName: String, byRole: String,
+    decidedById: { type: String, default: null }, decidedByName: { type: String, default: null }, decidedAt: { type: Date, default: null },
+    rejectReason: { type: String, default: null },
+    createdAt: { type: Date, default: Date.now },
+}));
+function gsPrWhat(r) {
+    if (r.kind === "rank") {
+        const up = rankIndex(r.toRank) > rankIndex(r.targetRank);
+        return (up ? "ترقية " : "تنزيل ") + r.targetName + " من " + r.targetRank + " إلى " + r.toRank;
+    }
+    return (r.delta >= 0 ? "إضافة " : "خصم ") + Math.abs(r.delta) + " نقطة لـ" + r.targetName;
+}
+function gsPrRow(r) {
+    return { id: String(r._id), no: r.no, kind: r.kind, targetUid: r.targetUid, targetName: r.targetName, targetRank: r.targetRank, targetUnit: r.targetUnit, targetSector: r.targetSector, delta: r.delta, toRank: r.toRank, reason: r.reason, status: r.status, byName: r.byName, byRole: r.byRole, decidedByName: r.decidedByName, decidedAt: r.decidedAt, rejectReason: r.rejectReason, createdAt: r.createdAt, what: gsPrWhat(r), up: r.kind === "rank" ? rankIndex(r.toRank) > rankIndex(r.targetRank) : null };
+}
+function gsPoke(uid) { try { sseBroadcast("fnotif", { id: "gs" }, c => c.uid === String(uid)); } catch (e) { } }
+async function gsPrApply(r, actorId, actorName) {
+    const settings = await getSettings();
+    const byTag = "قيادة الأمن العام";
+    const p = await Personnel.findOne({ discord: r.targetUid });
+    if (!p) return { ok: false, error: "الفرد غير موجود" };
+    const what = gsPrWhat(r);
+    if (r.kind === "points") {
+        const oldPoints = p.points || 0;
+        await Personnel.updateOne({ discord: r.targetUid }, { $inc: { points: r.delta } });
+        await Personnel.updateOne({ discord: r.targetUid, points: { $lt: 0 } }, { $set: { points: 0 } });
+        const after = await Personnel.findOne({ discord: r.targetUid }, { points: 1 }).lean();
+        const newPoints = after ? (after.points || 0) : oldPoints;
+        const gain = r.delta >= 0, amt = Math.abs(r.delta);
+        await pushNoticeTo(r.targetUid, "⭐ تم " + (gain ? "إضافة " : "خصم ") + amt + " نقطة " + (gain ? "لك" : "من نقاطك") + " بموافقة قيادة الأمن العام. نقاطك الآن: " + newPoints + ".\nالسبب: " + (r.reason || "-"), actorId, byTag);
+        if (r.byId && r.byId !== actorId) await pushNoticeTo(r.byId, "✅ انقبل طلبك: " + what + " (اعتمده " + actorName + ").", actorId, byTag);
+        await logEvent({ action: "تعديل نقاط", discordId: r.targetUid, discordTag: p.discordTag, actorId, actorTag: byTag, details: oldPoints + " ← " + newPoints + " (" + fmtDelta(newPoints - oldPoints) + ") — طلب " + r.byName + " (" + r.byRole + ") — اعتماد " + actorName + " — السبب: " + (r.reason || "-") });
+        notifyHighCommandOfPoints({ targetName: p.registeredName || p.discordTag, targetTag: p.discordTag, oldPoints, newPoints, delta: newPoints - oldPoints, actorTag: byTag + " (طلب " + r.byName + " — اعتماد " + actorName + ")", reason: r.reason || "-" }).catch(() => { });
+        if (gain) { try { await checkAutoPromotion(r.targetUid); } catch (e) { console.error("❌ gs checkAutoPromotion:", e.message); } }
+    } else {
+        const oldRank = p.rank;
+        const up = rankIndex(r.toRank) > rankIndex(oldRank);
+        const base = await pointsForReachingRank(r.toRank, settings);
+        p.rank = r.toRank;
+        p.points = up ? Math.max(p.points || 0, base) : base;
+        await p.save();
+        await pushNoticeTo(r.targetUid, "🎖️ تمت " + (up ? "ترقيتك" : "تنزيلك") + " من " + oldRank + " إلى " + r.toRank + " — بموافقة قيادة الأمن العام.\nالسبب: " + (r.reason || "-"), actorId, byTag);
+        if (r.byId && r.byId !== actorId) await pushNoticeTo(r.byId, "✅ انقبل طلبك: " + what + " (اعتمده " + actorName + ").", actorId, byTag);
+        await logEvent({ action: up ? "ترقية عسكري" : "تنزيل عسكري", discordId: p.discord, discordTag: p.discordTag, actorId, actorTag: byTag, details: oldRank + " ← " + r.toRank + " — طلب " + r.byName + " (" + r.byRole + ") — اعتماد " + actorName + " — السبب: " + (r.reason || "-") });
+    }
+    gsPoke(r.targetUid); if (r.byId) gsPoke(r.byId);
+    flNotifyMany(hcIds(settings), { title: CONFIG.SITE_NAME, body: "🎖️ بقرار الأمن العام: " + what, tag: "gs-pr-hc-" + r.no, level: "info", label: "🎖️ قرار من الأمن العام", ttl: 86400 }).catch(() => { });
+    return { ok: true };
+}
+app.get("/api/gs/pr/meta", gsAuth, async (req, res) => {
+    res.json({ ranks: CONFIG.MILITARY_RANKS, canSubmit: !!req.gs.isGS, canApprove: !!req.gs.isLeader, role: gsRoleLabel(req.gs) });
+});
+app.get("/api/gs/pr/list", gsAuth, async (req, res) => {
+    try {
+        const st = String(req.query.status || "");
+        const vis = (req.gs.isLeader || req.gs.senior) ? {} : { byId: req.user.id };
+        const cond = Object.assign({}, vis);
+        if (["pending", "approved", "rejected"].includes(st)) cond.status = st;
+        const [list, pending] = await Promise.all([
+            GsPointsReq.find(cond).sort({ createdAt: -1 }).limit(100).lean(),
+            GsPointsReq.countDocuments(Object.assign({}, vis, { status: "pending" })),
+        ]);
+        res.json({ list: list.map(x => Object.assign(gsPrRow(x), { mine: x.byId === req.user.id })), pending });
+    } catch (e) { res.status(500).json({ error: "تعذر التحميل" }); }
+});
+app.post("/api/gs/pr/submit", gsAuth, async (req, res) => {
+    try {
+        if (!req.gs.isGS) return res.status(403).json({ error: "التقديم لإدارة الأمن العام وقيادتها فقط" });
+        const b = req.body || {};
+        const kind = b.kind === "rank" ? "rank" : "points";
+        const targetUid = String(b.targetUid || "").trim();
+        const reason = String(b.reason || "").trim().slice(0, 500);
+        if (!targetUid) return res.status(400).json({ error: "حدد الفرد" });
+        if (targetUid === req.user.id) return res.status(400).json({ error: "ما تقدر تعدّل نقاطك أو رتبتك بنفسك" });
+        if (reason.length < 3) return res.status(400).json({ error: "اكتب السبب" });
+        const acc = await Account.findOne({ uid: targetUid, status: "approved", sector: { $in: GS_SECTOR_KEYS } }, { uid: 1, sector: 1 }).lean();
+        if (!acc) return res.status(400).json({ error: "الفرد لازم يكون من الدوريات أو أمن الطرق أو المكافحة" });
+        const p = await Personnel.findOne({ discord: targetUid }, { registeredName: 1, rank: 1, unit: 1, points: 1 }).lean();
+        if (!p || !p.registeredName) return res.status(400).json({ error: "الفرد غير مسجل بالموقع" });
+        let delta = 0, toRank = null;
+        if (kind === "points") {
+            delta = parseInt(b.delta, 10);
+            if (!delta || isNaN(delta)) return res.status(400).json({ error: "اكتب عدد النقاط" });
+            if (Math.abs(delta) > 500) return res.status(400).json({ error: "الحد الأقصى 500 نقطة بالطلب الواحد" });
+        } else {
+            toRank = String(b.toRank || "");
+            if (!CONFIG.MILITARY_RANKS.includes(toRank)) return res.status(400).json({ error: "رتبة غير معروفة" });
+            if (toRank === p.rank) return res.status(400).json({ error: "هذي رتبته الحالية" });
+        }
+        if (!req.gs.isLeader) {
+            const open = await GsPointsReq.countDocuments({ byId: req.user.id, status: "pending" });
+            if (open >= 20) return res.status(429).json({ error: "عندك طلبات كثيرة بانتظار الاعتماد" });
+        }
+        const byName = await mediaName(req.user.id);
+        const no = await gsNextNo("pr");
+        const r = await GsPointsReq.create({ no, kind, targetUid, targetName: p.registeredName, targetRank: p.rank, targetUnit: p.unit, targetSector: CONFIG.SECTORS[acc.sector] || "-", delta, toRank, reason, byId: req.user.id, byName, byRole: gsRoleLabel(req.gs) });
+        await gsLog("points", "رفع طلب رقم " + no + ": " + gsPrWhat(r), req.user.id, byName, no);
+        if (req.gs.isLeader) {
+            const out = await gsPrApply(r, req.user.id, byName);
+            if (!out.ok) { await GsPointsReq.updateOne({ _id: r._id }, { $set: { status: "rejected", rejectReason: out.error, decidedById: req.user.id, decidedByName: byName, decidedAt: new Date() } }); return res.status(400).json({ error: out.error }); }
+            await GsPointsReq.updateOne({ _id: r._id }, { $set: { status: "approved", decidedById: req.user.id, decidedByName: byName, decidedAt: new Date() } });
+            await gsLog("points", "تنفيذ مباشر رقم " + no + ": " + gsPrWhat(r), req.user.id, byName, no);
+            return res.json({ ok: true, applied: true, no });
+        }
+        const g = (req.settings && req.settings.generalSecurity) || {};
+        const leaders = [g.commanderId, g.deputyId].filter(Boolean);
+        flNotifyMany(leaders, { title: CONFIG.SITE_NAME, body: "📝 طلب بانتظار اعتمادك من " + byName + ": " + gsPrWhat(r), tag: "gs-pr-" + no, level: "warning", label: "📝 طلب بانتظار الاعتماد", ttl: 86400 * 2 }).catch(() => { });
+        res.json({ ok: true, applied: false, no });
+    } catch (e) { console.error("❌ gs pr submit:", e.message); res.status(500).json({ error: "تعذر رفع الطلب" }); }
+});
+app.post("/api/gs/pr/:id/decide", gsAuth, async (req, res) => {
+    try {
+        if (!req.gs.isLeader) return res.status(403).json({ error: "الاعتماد لقائد الأمن العام ونائبه فقط" });
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ error: "غير موجود" });
+        const approve = !!(req.body && req.body.approve);
+        const reason = String((req.body && req.body.reason) || "").trim().slice(0, 300);
+        if (!approve && reason.length < 2) return res.status(400).json({ error: "اكتب سبب الرفض" });
+        const name = await mediaName(req.user.id);
+        const r = await GsPointsReq.findOneAndUpdate({ _id: req.params.id, status: "pending" }, { $set: { status: approve ? "approved" : "rejected", decidedById: req.user.id, decidedByName: name, decidedAt: new Date(), rejectReason: approve ? null : reason } }, { new: true });
+        if (!r) return res.status(404).json({ error: "الطلب غير موجود أو تم البت فيه" });
+        if (approve) {
+            const out = await gsPrApply(r, req.user.id, name);
+            if (!out.ok) { await GsPointsReq.updateOne({ _id: r._id }, { $set: { status: "rejected", rejectReason: out.error } }); return res.status(400).json({ error: out.error }); }
+        } else {
+            await pushNoticeTo(r.byId, "❌ انرفض طلبك: " + gsPrWhat(r) + ". السبب: " + reason, req.user.id, "قيادة الأمن العام");
+            gsPoke(r.byId);
+        }
+        await gsLog("points", (approve ? "اعتماد" : "رفض") + " الطلب رقم " + r.no + ": " + gsPrWhat(r), req.user.id, name, r.no);
+        res.json({ ok: true });
+    } catch (e) { console.error("❌ gs pr decide:", e.message); res.status(500).json({ error: "تعذر البت بالطلب" }); }
+});
+app.post("/api/gs/pr/:id/cancel", gsAuth, async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ error: "غير موجود" });
+    const r = await GsPointsReq.deleteOne({ _id: req.params.id, byId: req.user.id, status: "pending" });
+    res.json({ ok: !!r.deletedCount });
+});
+
+// ───────── تعيين قيادة الإدارة العامة (كبار المسؤولين) ─────────
+function gsLeadView(settings) {
+    const g = (settings && settings.generalSecurity) || {};
+    return { commander: g.commanderId ? { id: g.commanderId, name: g.commanderName } : null, deputy: g.deputyId ? { id: g.deputyId, name: g.deputyName } : null, members: (g.members || []).map(m => ({ id: m.id, name: m.name })) };
+}
+app.get("/api/senior/gs", ensureSeniorAdmin, async (req, res) => { res.json(gsLeadView(await getSettings())); });
+app.post("/api/senior/gs/assign", ensureSeniorAdmin, async (req, res) => {
+    const { role, discordId } = req.body || {};
+    if (!["commander", "deputy", "member"].includes(role)) return res.status(400).json({ error: "دور غير معروف" });
+    if (!discordId || !String(discordId).trim()) return res.status(400).json({ error: "حدد الشخص" });
+    const person = await Personnel.findOne({ discord: String(discordId).trim() });
+    if (!person || !person.registeredName) return res.status(400).json({ error: "لازم يكون هذا الشخص مسجل بالموقع (أكمل بياناته) قبل تعيينه" });
+    const s = await getSettings();
+    if (!s.generalSecurity) s.generalSecurity = {};
+    const name = person.registeredName || person.discordTag || person.discord;
+    if (role === "member") {
+        const arr = s.generalSecurity.members || [];
+        if (arr.some(m => m.id === person.discord)) return res.status(400).json({ error: "هذا الشخص معيّن بالفعل" });
+        if (arr.length >= 30) return res.status(400).json({ error: "وصلت للحد الأقصى (30 عضو)" });
+        arr.push({ id: person.discord, name });
+        s.generalSecurity.members = arr;
+    } else { s.generalSecurity[role + "Id"] = person.discord; s.generalSecurity[role + "Name"] = name; }
+    s.markModified("generalSecurity");
+    await s.save();
+    await logEvent({ action: "تعيين الإدارة العامة للأمن العام", discordId: person.discord, discordTag: person.discordTag, actorId: req.user.id, actorTag: req.user.username, details: (role === "commander" ? "قائد" : role === "deputy" ? "نائب" : "عضو إدارة") + " — " + name });
+    res.json({ ok: true, lead: gsLeadView(s) });
+});
+app.post("/api/senior/gs/remove", ensureSeniorAdmin, async (req, res) => {
+    const { role, discordId } = req.body || {};
+    if (!["commander", "deputy", "member"].includes(role)) return res.status(400).json({ error: "دور غير معروف" });
+    const s = await getSettings();
+    if (!s.generalSecurity) return res.json({ ok: true });
+    let removed = "-";
+    if (role === "member") {
+        const arr = s.generalSecurity.members || [];
+        const hit = arr.find(m => m.id === discordId);
+        removed = hit ? hit.name : "-";
+        s.generalSecurity.members = arr.filter(m => m.id !== discordId);
+    } else { removed = s.generalSecurity[role + "Name"] || "-"; s.generalSecurity[role + "Id"] = null; s.generalSecurity[role + "Name"] = null; }
+    s.markModified("generalSecurity");
+    await s.save();
+    await logEvent({ action: "إزالة من الإدارة العامة للأمن العام", actorId: req.user.id, actorTag: req.user.username, details: role + " — " + removed });
+    res.json({ ok: true, lead: gsLeadView(s) });
+});
+
+
+const GS_CLIENT_JS = String.raw`
+/* ===== 📨 البرقيات + 📜 القرارات + 🛡️ الإدارة العامة للأمن العام ===== */
+var TGS = { me: null, tab: 'new', back: 'renderTgPage()', files: [] };
+var GSS = { tab: 'ov', ov: null, filter: '' };
+function tgCss() {
+    tgoCss();
+    if (document.getElementById('tg-css')) return;
+    var s = document.createElement('style'); s.id = 'tg-css';
+    s.textContent = '.tg-tabs{display:flex;gap:6px;overflow-x:auto;padding:4px 0 10px}' +
+        '.tg-tab{flex:0 0 auto;border:1px solid var(--border,#334155);background:var(--panel,#0f172a);color:#e5e7eb;padding:8px 12px;border-radius:10px;font-size:13px;cursor:pointer;white-space:nowrap}' +
+        '.tg-tab.on{background:linear-gradient(135deg,#0369a1,#1d4ed8);border-color:transparent;color:#fff}' +
+        '.tg-pill{display:inline-block;padding:2px 8px;border-radius:20px;font-size:11px;background:#334155;color:#e2e8f0}' +
+        '.tg-pill.new{background:#78350f;color:#fde68a}.tg-pill.review{background:#1e3a8a;color:#bfdbfe}.tg-pill.forwarded{background:#581c87;color:#e9d5ff}.tg-pill.answered{background:#14532d;color:#86efac}.tg-pill.closed{background:#374151;color:#9ca3af}' +
+        '.tg-imp-urgent{color:#fbbf24}.tg-imp-critical{color:#f87171;font-weight:bold}' +
+        '.tg-dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#ef4444;margin-inline-start:6px}' +
+        '.tg-bub{border-radius:12px;padding:8px 12px;margin:6px 0;max-width:92%;font-size:14px;white-space:pre-wrap;word-break:break-word}' +
+        '.tg-bub.sender{background:#1e3a8a;margin-inline-end:auto}.tg-bub.gs{background:#065f46;margin-inline-start:auto}.tg-bub.hc{background:#581c87;margin-inline-start:auto;border:1px solid #a855f7}.tg-bub.system{background:#1f2937;color:#9ca3af;font-size:12px;text-align:center;margin:6px auto}' +
+        '.tg-official{white-space:pre-wrap;line-height:2;font-size:14px;border:1px solid var(--border,#334155);border-radius:10px;padding:12px;background:rgba(255,255,255,.03)}' +
+        '.tg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}.tg-stat{border:1px solid var(--border,#334155);border-radius:10px;padding:10px;text-align:center}.tg-stat b{display:block;font-size:20px}.tg-stat span{font-size:12px;color:var(--muted,#94a3b8)}' +
+        '.tg-thumbs{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.tg-thumbs img{width:90px;height:90px;object-fit:cover;border-radius:8px;border:1px solid var(--border,#334155)}';
+    document.head.appendChild(s);
+}
+function tgDate(d) { try { return new Date(d).toLocaleString('ar-SA', { dateStyle: 'short', timeStyle: 'short' }); } catch (e) { return ''; } }
+function tgStatusPill(st, label) { return '<span class="tg-pill ' + spEsc(st) + '">' + spEsc(label || st) + '</span>'; }
+function tgImpHtml(imp, label) { return '<span class="tg-imp-' + spEsc(imp) + '">' + spEsc(label) + '</span>'; }
+function tgImpOpts(sel) { return [['normal', 'عادية'], ['urgent', 'عاجلة'], ['critical', 'عاجلة جداً']].map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === sel ? ' selected' : '') + '>' + o[1] + '</option>'; }).join(''); }
+function tgBody(h) { var b = document.getElementById('tg-body'); if (b) b.innerHTML = h; return b; }
+function tgErr(e) { tgBody('<div class="card" style="color:#f87171;">' + spEsc(e && e.message ? e.message : String(e)) + '</div>'); }
+
+/* ---------- التسجيل الصوتي ---------- */
+var TV = { rec: null, stream: null, chunks: [], mime: '', t0: 0, timer: null, blob: null, dur: 0, boxId: 'tv-box' };
+function tvReset() {
+    try { if (TV.rec && TV.rec.state !== 'inactive') { TV.rec.onstop = null; TV.rec.stop(); } } catch (e) { }
+    try { if (TV.stream) TV.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { }
+    if (TV.timer) clearInterval(TV.timer);
+    TV = { rec: null, stream: null, chunks: [], mime: '', t0: 0, timer: null, blob: null, dur: 0, boxId: 'tv-box' };
+}
+function tvPaint() {
+    var box = document.getElementById(TV.boxId); if (!box) return;
+    if (TV.rec) box.innerHTML = '<div class="row" style="gap:10px;justify-content:flex-start;"><span class="sp-rec-dot"></span><b id="tv-t">0:00</b><button class="btn danger sm" onclick="tvStop()">⏹️ إيقاف</button></div>';
+    else if (TV.blob) box.innerHTML = '<audio controls style="width:100%;" src="' + URL.createObjectURL(TV.blob) + '"></audio><div class="row" style="gap:8px;justify-content:flex-start;margin-top:6px;"><span style="color:#4ade80;font-size:13px;">✅ تسجيل جاهز (' + TV.dur + ' ث)</span><button class="btn gray sm" onclick="tvAgain()">🔁 إعادة</button></div>';
+    else box.innerHTML = '<button class="btn gray sm" onclick="tvStart()">🎙️ تسجيل صوتي</button>';
+}
+function tvAgain() { var b = TV.boxId; tvReset(); TV.boxId = b; tvPaint(); }
+async function tvStart() {
+    if (!spVoiceSupported()) return toast('متصفحك ما يدعم تسجيل الصوت');
+    var stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+    catch (e) { return toast('اسمح للمايك من إعدادات المتصفح'); }
+    var mime = spVoicePickMime(), rec;
+    try { rec = mime ? new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 32000 }) : new MediaRecorder(stream); }
+    catch (e) { stream.getTracks().forEach(function (t) { t.stop(); }); return toast('تعذر بدء التسجيل'); }
+    TV.stream = stream; TV.rec = rec; TV.chunks = []; TV.blob = null;
+    TV.mime = String(rec.mimeType || mime || 'audio/webm').split(';')[0];
+    rec.ondataavailable = function (e) { if (e.data && e.data.size) TV.chunks.push(e.data); };
+    rec.onstop = function () {
+        var dur = (Date.now() - TV.t0) / 1000;
+        try { TV.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { }
+        if (TV.timer) { clearInterval(TV.timer); TV.timer = null; }
+        TV.rec = null;
+        if (dur < 1 || !TV.chunks.length) { TV.chunks = []; toast('التسجيل قصير'); return tvPaint(); }
+        var blob = new Blob(TV.chunks, { type: TV.mime }); TV.chunks = [];
+        if (blob.size > 3.8 * 1024 * 1024) { toast('التسجيل كبير، قصّر'); return tvPaint(); }
+        TV.blob = blob; TV.dur = Math.max(1, Math.round(dur)); tvPaint();
+    };
+    TV.t0 = Date.now(); rec.start(250);
+    TV.timer = setInterval(function () {
+        var el = document.getElementById('tv-t'); if (el) el.textContent = spFmtDur((Date.now() - TV.t0) / 1000);
+        if (Date.now() - TV.t0 > 120000) tvStop();
+    }, 200);
+    tvPaint();
+}
+function tvStop() { try { if (TV.rec && TV.rec.state !== 'inactive') TV.rec.stop(); } catch (e) { } }
+async function tvPayload() {
+    if (!TV.blob) return {};
+    var b64 = await exBlobToB64(TV.blob);
+    return { audio: b64, audioMime: TV.mime, audioDuration: TV.dur };
+}
+function tvHtml() { return '<div id="tv-box" style="margin:8px 0;"></div>'; }
+async function tgPickImages(inputId) {
+    var el = document.getElementById(inputId), out = [];
+    if (!el || !el.files) return out;
+    var n = Math.min(el.files.length, 4);
+    for (var i = 0; i < n; i++) out.push(await exCompress(el.files[i], 1280, 0.7));
+    return out;
+}
+
+/* ---------- صفحة البرقيات والقرارات (للجميع) ---------- */
+function tgTabsList() {
+    var m = TGS.me || {}, t = [];
+    if (m.canSubmit) t.push(['new', '✍️ برقية جديدة'], ['mine', '📋 برقياتي']);
+    if (m.isHC) t.push(['hcin', '⭐ واردة من الأمن العام'], ['hcdec', '📜 قرار للأمن العام']);
+    t.push(['dec', '📜 القرارات والتعاميم']);
+    return t;
+}
+function tgPaintTabs() {
+    var el = document.getElementById('tg-tabs'); if (!el) return;
+    el.innerHTML = tgTabsList().map(function (t) { return '<button class="tg-tab' + (t[0] === TGS.tab ? ' on' : '') + '" data-t="' + t[0] + '" onclick="tgGo(this.dataset.t)">' + t[1] + '</button>'; }).join('');
+}
+function tgGo(t) { TGS.tab = t; tgPaintTabs(); tgLoad(); }
+function tgLoad() {
+    var t = TGS.tab; tvReset();
+    tgBody('<div class="card center" style="color:var(--muted);">جارِ التحميل...</div>');
+    if (t === 'new') return tgNewForm();
+    if (t === 'mine') return tgMine();
+    if (t === 'dec') return tgDecisions();
+    if (t === 'hcin') return tgHcList();
+    if (t === 'hcdec') return tgHcDecForm();
+}
+function tgNewForm() {
+    var m = TGS.me.me || {};
+    tgBody('<div class="card"><h3>🎖️ تذكرة رفع برقية رسمية</h3>' +
+        '<div style="font-size:13px;color:var(--muted);margin-bottom:8px;">الجهة المرفوع إليها: <b>الإدارة العامة للأمن العام</b></div>' +
+        '<div class="card" style="margin:0 0 10px;font-size:13px;">مقدم البرقية (تلقائي): <b>' + spEsc(m.name) + '</b> • ' + spEsc(m.rank) + ' • ' + spEsc(m.sectorLabel) + ' • الكود: ' + spEsc(m.code) + '</div>' +
+        '<label>موضوع البرقية</label><input id="tg-subject" maxlength="120" placeholder="مثال: طلب نقل / بلاغ عن تجاوز / اقتراح تطويري">' +
+        '<label>درجة الأهمية</label><select id="tg-imp">' + tgImpOpts('normal') + '</select>' +
+        '<label>نص البرقية (اذكر الموضوع بالتفصيل)</label><textarea id="tg-text" rows="7" maxlength="4000" placeholder="اكتب تفاصيل الموضوع بشكل دقيق، وراح تنرسل بصيغة رسمية تلقائياً لقيادة الإدارة العامة للأمن العام"></textarea>' +
+        '<label>مرفقات / أدلة (صور — اختياري، حد أقصى 4)</label><input type="file" id="tg-files" accept="image/*" multiple>' +
+        '<label style="display:flex;gap:8px;align-items:center;margin-top:10px;"><input type="checkbox" id="tg-oath" style="width:auto;"> أعتمد هذه البرقية وأقر بصحة ما ورد فيها (اسمي وتاريخ الرفع يتسجلون تلقائياً كتوقيع)</label>' +
+        '<div style="font-size:12px;color:var(--gold-soft,#fbbf24);margin:8px 0;">📌 تنويه: وضّح موضوع البرقية بشكل دقيق لضمان مراجعتها من الجهة المختصة. وبعد الرفع تقدر الإدارة تتواصل معك كتابةً أو صوتياً من نفس البرقية.</div>' +
+        '<button class="btn" id="tg-send" onclick="tgSubmit()">📨 رفع البرقية</button></div>');
+}
+async function tgSubmit() {
+    var subject = document.getElementById('tg-subject').value.trim(), body = document.getElementById('tg-text').value.trim();
+    if (subject.length < 3) return toast('اكتب موضوع البرقية');
+    if (body.length < 10) return toast('اكتب تفاصيل البرقية');
+    if (!document.getElementById('tg-oath').checked) return toast('لازم تعتمد البرقية');
+    var btn = document.getElementById('tg-send'); if (btn) btn.disabled = true;
+    try {
+        var atts = await tgPickImages('tg-files');
+        var r = await api('/api/tg/submit', { method: 'POST', body: JSON.stringify({ subject: subject, importance: document.getElementById('tg-imp').value, body: body, atts: atts, oath: true }) });
+        toast('✅ انرفعت برقيتك رقم ' + r.no);
+        renderTgPage('mine');
+    } catch (e) { toast(e.message); if (btn) btn.disabled = false; }
+}
+function tgRowHtml(t, role) {
+    var unread = role === 'owner' ? t.unreadSender : t.unreadGs;
+    return '<div class="card" style="margin:0 0 8px;cursor:pointer;" data-id="' + t.id + '" data-role="' + role + '" onclick="tgOpen(this.dataset.id, this.dataset.role)">' +
+        '<div class="row"><b>#' + t.no + ' — ' + spEsc(t.subject) + (unread ? '<span class="tg-dot"></span>' : '') + '</b>' + tgStatusPill(t.status, t.statusLabel) + '</div>' +
+        '<div style="font-size:12px;color:var(--muted);margin-top:4px;">' + (role !== 'owner' ? spEsc(t.name) + ' • ' + spEsc(t.rank) + ' • ' + spEsc(t.sectorLabel) + ' • ' : '') + tgImpHtml(t.importance, t.impLabel) + ' • ' + tgDate(t.createdAt) + '</div></div>';
+}
+async function tgMine() {
+    try {
+        var m = TGS.me;
+        tgBody((m.mine || []).map(function (t) { return tgRowHtml(t, 'owner'); }).join('') || '<div class="card center" style="color:var(--muted);">ما رفعت أي برقية بعد</div>');
+    } catch (e) { tgErr(e); }
+}
+async function tgHcList() {
+    try {
+        var r = await api('/api/tg/hc/list', { noLock: true });
+        tgBody((r.list || []).map(function (t) { return tgRowHtml(t, 'hc'); }).join('') || '<div class="card center" style="color:var(--muted);">ما وصلت أي برقية من الإدارة العامة بعد</div>');
+    } catch (e) { tgErr(e); }
+}
+function tgHcDecForm() {
+    tgBody('<div class="card"><h3>📜 قرار / تعميم من القيادة العليا للإدارة العامة للأمن العام</h3>' +
+        '<div style="font-size:13px;color:var(--muted);margin-bottom:8px;">يوصل للإدارة العامة وهي تصدره رسمياً وتوجهه للمعنيين.</div>' +
+        '<label>النوع</label><select id="hd-kind"><option value="decision">قرار</option><option value="circular">تعميم</option></select>' +
+        '<label>العنوان</label><input id="hd-title" maxlength="120">' +
+        '<label>نص القرار</label><textarea id="hd-body" rows="6" maxlength="4000"></textarea>' +
+        '<button class="btn" onclick="tgHcDecSend()">إرسال للإدارة العامة</button></div>');
+}
+async function tgHcDecSend() {
+    try {
+        await api('/api/tg/hc/decisions', { method: 'POST', body: JSON.stringify({ kind: document.getElementById('hd-kind').value, title: document.getElementById('hd-title').value, body: document.getElementById('hd-body').value }) });
+        toast('✅ وصل القرار للإدارة العامة'); tgHcDecForm();
+    } catch (e) { toast(e.message); }
+}
+async function tgDecisions() {
+    try {
+        var r = await api('/api/tg/decisions/mine', { noLock: true });
+        tgBody((r.list || []).map(function (d) {
+            return '<div class="card" style="margin:0 0 8px;"><div class="row" style="cursor:pointer;" data-id="' + d.id + '" onclick="tgDecToggle(this.dataset.id)">' +
+                '<b>' + (d.kind === 'circular' ? '📢 تعميم' : '📜 قرار') + ' #' + (d.no || '-') + ' — ' + spEsc(d.title) + (d.readAt ? '' : '<span class="tg-dot" id="dd-dot-' + d.id + '"></span>') + '</b><span style="font-size:12px;color:var(--muted);">' + tgDate(d.issuedAt) + '</span></div>' +
+                '<div id="dd-' + d.id + '" style="display:none;margin-top:8px;"><div class="tg-official">' + spEsc(d.official) + '</div></div></div>';
+        }).join('') || '<div class="card center" style="color:var(--muted);">ما وصلك أي قرار أو تعميم</div>');
+    } catch (e) { tgErr(e); }
+}
+async function tgDecToggle(id) {
+    var el = document.getElementById('dd-' + id); if (!el) return;
+    var open = el.style.display === 'none'; el.style.display = open ? 'block' : 'none';
+    if (open) {
+        var dot = document.getElementById('dd-dot-' + id);
+        if (dot) { try { await api('/api/tg/decisions/' + id + '/read', { method: 'POST', body: '{}', noLock: true }); dot.parentNode.removeChild(dot); } catch (e) { } }
+    }
+}
+
+/* ---------- تفاصيل البرقية (مقدم / إدارة / قيادة عليا) ---------- */
+async function tgDetail(id) {
+    var box = document.getElementById('tg-d'); if (!box) return;
+    var r;
+    try { r = await api('/api/tg/' + id, { noLock: true }); } catch (e) { box.innerHTML = '<div class="card" style="color:#f87171;">' + spEsc(e.message) + '</div>'; return; }
+    var t = r.tg, role = r.role, h = '';
+    h += '<div class="card"><div class="row"><h3>#' + t.no + ' — ' + spEsc(t.subject) + '</h3>' + tgStatusPill(t.status, t.statusLabel) + '</div>' +
+        '<div style="font-size:13px;color:var(--muted);">من: <b style="color:#e5e7eb;">' + spEsc(t.name) + '</b> • ' + spEsc(t.rank) + ' • ' + spEsc(t.sectorLabel) + ' • الكود: ' + spEsc(t.code) + '<br>الأهمية: ' + tgImpHtml(t.importance, t.impLabel) + ' • ' + tgDate(t.createdAt) + (t.handledByName ? ' • المتابع: ' + spEsc(t.handledByName) : '') + '</div>' +
+        '<details style="margin-top:10px;"><summary style="cursor:pointer;">📄 النص الرسمي للبرقية</summary><div class="tg-official" style="margin-top:8px;">' + spEsc(t.official) + '</div></details>' +
+        (t.atts.length ? '<div class="tg-thumbs">' + t.atts.map(function (a) { return '<a href="/api/tg/' + t.id + '/att/' + a.i + '" target="_blank"><img src="/api/tg/' + t.id + '/att/' + a.i + '"></a>'; }).join('') + '</div>' : '') + '</div>';
+    if (t.fwd && role !== 'owner') {
+        h += '<div class="card"><b>⭐ مرفوعة للقيادة العليا</b> <span style="font-size:12px;color:var(--muted);">بواسطة ' + spEsc(t.fwd.byName) + ' • ' + tgDate(t.fwd.at) + '</span>' +
+            '<details style="margin-top:8px;"><summary style="cursor:pointer;">📄 نص الرفع للقيادة العليا</summary><div class="tg-official" style="margin-top:8px;">' + spEsc(t.fwdOfficial) + '</div></details>' +
+            (t.fwd.atts && t.fwd.atts.length ? '<div class="tg-thumbs">' + t.fwd.atts.map(function (a) { return '<a href="/api/tg/' + t.id + '/att/' + a.i + '?src=fwd" target="_blank"><img src="/api/tg/' + t.id + '/att/' + a.i + '?src=fwd"></a>'; }).join('') + '</div>' : '') + '</div>';
+    }
+    h += '<div class="card"><b>💬 المحادثة</b><div id="tg-thread" style="margin-top:8px;">' + (t.messages.length ? t.messages.map(function (m) {
+        return '<div class="tg-bub ' + spEsc(m.side) + '">' + (m.side !== 'system' ? '<div style="font-size:11px;opacity:.8;margin-bottom:3px;">' + spEsc(m.name) + ' • ' + spEsc(m.role) + (m.hcLabel ? ' • ' + spEsc(m.hcLabel) : '') + '</div>' : '') +
+            (m.text ? spEsc(m.text) : '') + (m.hasAudio ? '<audio controls preload="none" style="width:100%;margin-top:6px;" src="/api/tg/' + t.id + '/audio/' + m.i + '"></audio>' : '') +
+            '<div style="font-size:10px;opacity:.6;margin-top:3px;">' + tgDate(m.at) + '</div></div>';
+    }).join('') : '<div style="color:var(--muted);font-size:13px;">ما فيه ردود لين الحين</div>') + '</div></div>';
+    if (role === 'gs' && t.status !== 'closed') {
+        h += '<div class="card"><div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-start;">' +
+            (t.status === 'new' ? '<button class="btn sm" onclick="tgSetStatus(\'' + t.id + '\',\'review\')">✋ استلام للمراجعة</button>' : '') +
+            (t.status !== 'forwarded' ? '<button class="btn sm" style="background:#6d28d9;color:#fff;" onclick="tgForwardForm(\'' + t.id + '\')">⭐ رفع للقيادة العليا</button>' : '') +
+            '<button class="btn danger sm" onclick="tgSetStatus(\'' + t.id + '\',\'closed\')">🔒 إغلاق</button></div></div>';
+    }
+    if (role === 'hc' && (t.status === 'forwarded' || t.status === 'answered')) {
+        h += '<div class="card"><b>⭐ رد القيادة العليا</b><label>نوع الرد</label><select id="tg-hcres"><option value="approved">✅ موافقة</option><option value="rejected">❌ رفض</option><option value="directive">📌 توجيه</option></select>' +
+            '<textarea id="tg-msg" rows="3" placeholder="اكتب الرد..." style="margin-top:8px;"></textarea>' + tvHtml() +
+            '<button class="btn" onclick="tgHcReply(\'' + t.id + '\')">إرسال الرد</button></div>';
+    } else if (role !== 'hc' && t.status !== 'closed') {
+        h += '<div class="card"><textarea id="tg-msg" rows="3" placeholder="' + (role === 'gs' ? 'اكتب ردك على مقدم البرقية...' : 'اكتب رسالة للإدارة العامة...') + '"></textarea>' + tvHtml() +
+            '<div class="row" style="gap:6px;justify-content:flex-start;flex-wrap:wrap;"><button class="btn sm" onclick="tgSendMsg(\'' + t.id + '\',\'\')">إرسال</button>' +
+            (role === 'gs' ? '<button class="btn sm gray" onclick="tgSendMsg(\'' + t.id + '\',\'answered\')">إرسال + تم الرد</button><button class="btn sm danger" onclick="tgSendMsg(\'' + t.id + '\',\'closed\')">إرسال + إغلاق</button>' : '') + '</div></div>';
+    }
+    box.innerHTML = h;
+    TV.boxId = 'tv-box'; tvPaint();
+    var th = document.getElementById('tg-thread'); if (th && th.lastElementChild) th.lastElementChild.scrollIntoView({ block: 'nearest' });
+}
+async function tgSendMsg(id, finish) {
+    var text = (document.getElementById('tg-msg') || {}).value || '';
+    try {
+        var au = await tvPayload();
+        if (!text.trim() && !au.audio) return toast('اكتب رسالة أو سجّل صوت');
+        await api('/api/tg/' + id + '/message', { method: 'POST', body: JSON.stringify(Object.assign({ text: text, finish: finish }, au)) });
+        tvReset(); tgDetail(id);
+    } catch (e) { toast(e.message); }
+}
+async function tgHcReply(id) {
+    var text = (document.getElementById('tg-msg') || {}).value || '';
+    try {
+        var au = await tvPayload();
+        if (!text.trim() && !au.audio) return toast('اكتب الرد أو سجّل صوت');
+        await api('/api/tg/' + id + '/hc-reply', { method: 'POST', body: JSON.stringify(Object.assign({ text: text, result: document.getElementById('tg-hcres').value }, au)) });
+        toast('✅ انرسل الرد'); tvReset(); tgDetail(id);
+    } catch (e) { toast(e.message); }
+}
+async function tgSetStatus(id, status) {
+    if (status === 'closed' && !(await confirmModal('متأكد تبي تغلق هذي البرقية؟'))) return;
+    try { await api('/api/gs/telegrams/' + id + '/status', { method: 'POST', body: JSON.stringify({ status: status }) }); tgDetail(id); }
+    catch (e) { toast(e.message); }
+}
+async function tgForwardForm(id) {
+    var r;
+    try { r = await api('/api/tg/' + id, { noLock: true }); } catch (e) { return toast(e.message); }
+    var t = r.tg;
+    mdModal('<h3>⭐ رفع برقية للقيادة العليا</h3>' +
+        '<div style="font-size:13px;color:var(--muted);margin-bottom:6px;">المرفوع من: <b>الإدارة العامة للأمن العام</b> (اسمك وتاريخ الرفع يتسجلون تلقائياً)<br>الجهة المرفوع إليها: <b>القيادة العليا</b><br>نص البرقية الأصلية يرفق تلقائياً مع بيانات مقدمها.</div>' +
+        '<label>موضوع البرقية</label><input id="fw-subject" maxlength="120" value="' + spEsc(t.subject) + '">' +
+        '<label>درجة الأهمية</label><select id="fw-imp">' + tgImpOpts(t.importance) + '</select>' +
+        '<label>ملخص الإدارة العامة (اختياري)</label><textarea id="fw-body" rows="3" maxlength="3000" placeholder="خلاصة الموضوع باختصار"></textarea>' +
+        '<label>توصية الإدارة العامة</label><textarea id="fw-rec" rows="3" maxlength="2000" placeholder="مثال: نوصي بالموافقة / نرفعها لسعادتكم للتوجيه"></textarea>' +
+        '<label>مرفقات إضافية (صور — اختياري)</label><input type="file" id="fw-files" accept="image/*" multiple>' +
+        '<div class="row" style="gap:8px;margin-top:10px;"><button class="btn" onclick="tgForwardSend(\'' + id + '\')">رفع</button><button class="btn gray" onclick="mdModalClose()">إلغاء</button></div>');
+}
+async function tgForwardSend(id) {
+    var rec = document.getElementById('fw-rec').value.trim();
+    if (rec.length < 3) return toast('اكتب توصية الإدارة العامة');
+    if (!(await confirmModal('متأكد تبي ترفع هذي البرقية للقيادة العليا؟'))) return;
+    try {
+        var atts = await tgPickImages('fw-files');
+        await api('/api/gs/telegrams/' + id + '/forward', { method: 'POST', body: JSON.stringify({ subject: document.getElementById('fw-subject').value, importance: document.getElementById('fw-imp').value, body: document.getElementById('fw-body').value, recommendation: rec, atts: atts }) });
+        mdModalClose(); toast('✅ انرفعت للقيادة العليا'); tgDetail(id);
+    } catch (e) { toast(e.message); }
+}
+
+/* ---------- لوحة الإدارة العامة للأمن العام ---------- */
+function gsTabsList() { return [['ov', '📊 نظرة عامة'], ['tg', '📨 البرقيات'], ['dec', '📜 القرارات والتعاميم'], ['pr', '⭐ النقاط والرتب'], ['ppl', '👥 الأفراد'], ['top', '🏆 الأفضل'], ['log', '🧾 السجل']]; }
+async function renderGsPanel(tab) {
+    tgCss(); tvReset();
+    document.getElementById('app').innerHTML = '<div class="card row"><h2>🛡️ الإدارة العامة للأمن العام</h2><button class="btn gray sm" onclick="renderDashboard()">رجوع للوحتي</button></div>' +
+        '<div id="tg-tabs" class="tg-tabs"></div><div id="tg-body"></div>';
+    var t = gsTabsList();
+    GSS.tab = (tab && t.some(function (x) { return x[0] === tab; })) ? tab : 'ov';
+    gsPaintTabs(); gsLoad();
+}
+function gsPaintTabs() {
+    var el = document.getElementById('tg-tabs'); if (!el) return;
+    el.innerHTML = gsTabsList().map(function (t) { return '<button class="tg-tab' + (t[0] === GSS.tab ? ' on' : '') + '" data-t="' + t[0] + '" onclick="gsGo(this.dataset.t)">' + t[1] + '</button>'; }).join('');
+}
+function gsGo(t) { GSS.tab = t; gsPaintTabs(); gsLoad(); }
+function gsLoad() {
+    tgBody('<div class="card center" style="color:var(--muted);">جارِ التحميل...</div>');
+    var t = GSS.tab;
+    if (t === 'ov') return gsOverview();
+    if (t === 'tg') return gsTelegrams();
+    if (t === 'dec') return gsDecisions();
+    if (t === 'pr') return gsPr();
+    if (t === 'ppl') return gsPeople('');
+    if (t === 'top') return gsTop();
+    if (t === 'log') return gsLog();
+}
+function gsStat(n, l) { return '<div class="tg-stat"><b>' + n + '</b><span>' + l + '</span></div>'; }
+async function gsOverview() {
+    try {
+        var o = await api('/api/gs/overview', { noLock: true }); GSS.ov = o;
+        var T = o.totals, h = '<div class="card"><b>إجمالي القطاعات الثلاثة (الدوريات • أمن الطرق • المكافحة)</b><div class="tg-grid" style="margin-top:8px;">' +
+            gsStat(T.members, 'إجمالي الأفراد') + gsStat(T.inNow, 'حاضر الآن') + gsStat(T.absent, 'غياب اليوم') + gsStat(T.pendingViolations, 'مخالفات معلقة') + gsStat(T.pendingReports, 'تقارير معلقة') + gsStat(T.pendingLeaves, 'طلبات إجازة معلقة') + gsStat(T.activeLeaves, 'إجازات نشطة') + '</div></div>';
+        h += '<div class="card"><b>📨 البرقيات والقرارات</b><div class="tg-grid" style="margin-top:8px;">' + gsStat(o.telegrams.new, 'برقيات جديدة') + gsStat(o.telegrams.review, 'قيد المراجعة') + gsStat(o.telegrams.forwarded, 'عند القيادة العليا') + gsStat(o.telegrams.answered, 'تم الرد') + gsStat(o.decisions.incoming, 'قرارات واردة بانتظار الإصدار') + gsStat(o.decisions.issued, 'قرارات صادرة') + '</div></div>';
+        h += o.sectors.map(function (s) {
+            var L = s.lead;
+            return '<div class="card"><h3>' + spEsc(s.label) + '</h3><div class="tg-grid">' + gsStat(s.members, 'الأفراد') + gsStat(s.inNow, 'حاضر الآن') + gsStat(s.absent, 'غياب اليوم') + gsStat(s.pendingViolations, 'مخالفات معلقة') + gsStat(s.pendingReports, 'تقارير معلقة') + gsStat(s.pendingLeaves + ' / ' + s.activeLeaves, 'إجازات معلقة / نشطة') + '</div>' +
+                '<div style="font-size:13px;margin-top:10px;line-height:2;">🎖️ القائد: ' + (L.commander ? spEsc(L.commander) : '<span style="color:#f87171;">⚠️ غير معيّن</span>') + '<br>🎖️ النائب: ' + (L.deputy ? spEsc(L.deputy) : '<span style="color:#f87171;">⚠️ غير معيّن</span>') + '<br>👥 مسؤول الأفراد: ' + (L.personnelOfficer ? spEsc(L.personnelOfficer) : '<span style="color:#f87171;">⚠️ غير معيّن</span>') + '</div></div>';
+        }).join('');
+        var g = o.gsLead;
+        h += '<div class="card"><b>🛡️ قيادة الإدارة العامة للأمن العام</b><div style="font-size:13px;margin-top:8px;line-height:2;">القائد: ' + (g.commander ? spEsc(g.commander) : '—') + '<br>النائب: ' + (g.deputy ? spEsc(g.deputy) : '—') + '<br>الإدارة: ' + (g.members.length ? g.members.map(spEsc).join('، ') : '—') + '</div></div>';
+        tgBody(h);
+    } catch (e) { tgErr(e); }
+}
+async function gsTelegrams(filter) {
+    if (filter !== undefined) GSS.filter = filter;
+    try {
+        var r = await api('/api/gs/telegrams?status=' + encodeURIComponent(GSS.filter || ''), { noLock: true });
+        var chips = [['', 'الكل'], ['new', 'جديدة'], ['review', 'قيد المراجعة'], ['forwarded', 'عند القيادة العليا'], ['answered', 'تم الرد'], ['closed', 'مغلقة']].map(function (c) {
+            return '<button class="tg-tab' + (c[0] === (GSS.filter || '') ? ' on' : '') + '" data-f="' + c[0] + '" onclick="gsTelegrams(this.dataset.f)">' + c[1] + '</button>';
+        }).join('');
+        tgBody('<div class="tg-tabs">' + chips + '</div>' + ((r.list || []).map(function (t) { return tgRowHtml(t, 'gs'); }).join('') || '<div class="card center" style="color:var(--muted);">لا توجد برقيات</div>'));
+    } catch (e) { tgErr(e); }
+}
+async function gsDecisions() {
+    try {
+        var r = await api('/api/gs/decisions', { noLock: true });
+        var inc = r.list.filter(function (d) { return d.status === 'incoming'; }), iss = r.list.filter(function (d) { return d.status === 'issued'; });
+        var h = '<div class="card row"><b>📜 القرارات والتعاميم</b><button class="btn sm" onclick="gsIssueForm()">➕ إصدار قرار / تعميم</button></div>';
+        if (inc.length) h += '<div class="card"><b>⭐ واردة من القيادة العليا (بانتظار الإصدار)</b>' + inc.map(function (d) {
+            return '<div class="card" style="margin:8px 0 0;"><b>' + (d.kind === 'circular' ? '📢' : '📜') + ' ' + spEsc(d.title) + '</b><div style="font-size:13px;white-space:pre-wrap;margin-top:4px;">' + spEsc(d.body) + '</div>' +
+                '<div class="row" style="gap:6px;margin-top:8px;justify-content:flex-start;"><button class="btn sm" data-id="' + d.id + '" onclick="gsIssueForm(this.dataset.id)">📤 إصدار رسمي</button><button class="btn danger sm" data-id="' + d.id + '" onclick="gsDelIncoming(this.dataset.id)">حذف</button></div></div>';
+        }).join('') + '</div>';
+        h += iss.map(function (d) {
+            return '<div class="card" style="margin:0 0 8px;cursor:pointer;" data-id="' + d.id + '" onclick="gsReaders(this.dataset.id)"><div class="row"><b>' + (d.kind === 'circular' ? '📢 تعميم' : '📜 قرار') + ' #' + (d.no || '-') + ' — ' + spEsc(d.title) + '</b><span class="tg-pill ' + (d.read >= d.total ? 'answered' : 'new') + '">اطلع ' + d.read + ' من ' + d.total + '</span></div>' +
+                '<div style="font-size:12px;color:var(--muted);margin-top:4px;">' + spEsc(d.issuedByName || '') + ' • ' + tgDate(d.issuedAt) + (d.source === 'hc' ? ' • ⭐ بتوجيه القيادة العليا' : '') + ' — اضغط لمعرفة من اطلع ومن لم يطلع</div></div>';
+        }).join('') || (inc.length ? '' : '<div class="card center" style="color:var(--muted);">ما صدر أي قرار بعد</div>');
+        GSS.decs = r.list; tgBody(h);
+    } catch (e) { tgErr(e); }
+}
+async function gsDelIncoming(id) {
+    if (!(await confirmModal('متأكد تبي تحذف هذا القرار الوارد؟'))) return;
+    try { await api('/api/gs/decisions/' + id, { method: 'DELETE' }); gsDecisions(); } catch (e) { toast(e.message); }
+}
+async function gsReaders(id) {
+    try {
+        var r = await api('/api/gs/decisions/' + id + '/readers', { noLock: true });
+        mdModal('<h3>📜 #' + (r.no || '-') + ' — ' + spEsc(r.title) + '</h3><div style="font-size:13px;margin-bottom:6px;color:#4ade80;">✅ اطلعوا (' + r.read.length + ')</div>' +
+            (r.read.map(function (x) { return '<div style="font-size:13px;">' + spEsc(x.name) + ' <span style="color:var(--muted);font-size:11px;">' + tgDate(x.at) + '</span></div>'; }).join('') || '<div style="font-size:12px;color:var(--muted);">لا أحد</div>') +
+            '<div style="font-size:13px;margin:10px 0 6px;color:#fbbf24;">⏳ لم يطلعوا (' + r.unread.length + ')</div>' +
+            (r.unread.map(function (x) { return '<div style="font-size:13px;">' + spEsc(x.name) + '</div>'; }).join('') || '<div style="font-size:12px;color:var(--muted);">الكل اطلع</div>') +
+            '<button class="btn gray sm" style="margin-top:10px;" onclick="mdModalClose()">إغلاق</button>');
+    } catch (e) { toast(e.message); }
+}
+var GSI = { uids: {}, incomingId: null };
+async function gsIssueForm(incomingId) {
+    GSI = { uids: {}, incomingId: incomingId || null };
+    var inc = incomingId && GSS.decs ? GSS.decs.filter(function (d) { return d.id === incomingId; })[0] : null;
+    var secs = (GSS.ov && GSS.ov.sectorsAll) || [];
+    if (!secs.length) { try { GSS.ov = await api('/api/gs/overview', { noLock: true }); secs = GSS.ov.sectorsAll; } catch (e) { } }
+    mdModal('<h3>📤 إصدار ' + (inc ? 'القرار الوارد' : 'قرار / تعميم') + '</h3>' +
+        '<label>النوع</label><select id="is-kind"><option value="decision"' + (inc && inc.kind === 'decision' ? ' selected' : '') + '>قرار</option><option value="circular"' + (inc && inc.kind === 'circular' ? ' selected' : '') + '>تعميم</option></select>' +
+        '<label>العنوان</label><input id="is-title" maxlength="120" value="' + spEsc(inc ? inc.title : '') + '">' +
+        '<label>نص القرار (يصدر بصيغة رسمية تلقائياً برقم وتاريخ)</label><textarea id="is-body" rows="5" maxlength="4000">' + spEsc(inc ? inc.body : '') + '</textarea>' +
+        '<label>توجيهه إلى:</label><div style="display:grid;gap:4px;font-size:13px;">' +
+        '<label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="is-all" style="width:auto;"> الجميع (كل القطاعات + الضباط)</label>' +
+        secs.map(function (s) { return '<label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" class="is-sec" value="' + spEsc(s.key) + '" style="width:auto;"> ' + spEsc(s.label) + '</label>'; }).join('') +
+        '<label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="is-off" style="width:auto;"> الضباط</label></div>' +
+        '<label>أشخاص محددين (اختياري)</label><input id="is-q" placeholder="🔍 ابحث بالاسم" oninput="gsFindPeople(this.value)"><div id="is-res"></div><div id="is-picked" style="font-size:12px;margin-top:6px;"></div>' +
+        '<div class="row" style="gap:8px;margin-top:10px;"><button class="btn" onclick="gsIssueSend()">📤 إصدار</button><button class="btn gray" onclick="mdModalClose()">إلغاء</button></div>');
+}
+var gsFindTimer = null;
+function gsFindPeople(q) {
+    clearTimeout(gsFindTimer);
+    gsFindTimer = setTimeout(async function () {
+        var box = document.getElementById('is-res'); if (!box) return;
+        if (!q.trim()) { box.innerHTML = ''; return; }
+        try {
+            var r = await api('/api/gs/find?q=' + encodeURIComponent(q), { noLock: true });
+            GSI.found = r.list;
+            box.innerHTML = r.list.map(function (p, i) { return '<div class="row" style="padding:4px 0;"><span style="font-size:13px;">' + spEsc(p.name) + ' <span style="color:var(--muted);font-size:11px;">' + spEsc(p.rank || '') + '</span></span><button class="btn sm gray" data-i="' + i + '" onclick="gsPickPerson(this.dataset.i)">إضافة</button></div>'; }).join('') || '<div style="font-size:12px;color:var(--muted);">لا نتائج</div>';
+        } catch (e) { box.innerHTML = ''; }
+    }, 350);
+}
+function gsPickPerson(i) {
+    var p = (GSI.found || [])[parseInt(i, 10)]; if (!p) return;
+    GSI.uids[p.id] = p.name;
+    var el = document.getElementById('is-picked'); if (el) el.textContent = 'المحددين: ' + Object.keys(GSI.uids).map(function (k) { return GSI.uids[k]; }).join('، ');
+}
+async function gsIssueSend() {
+    var secs = Array.prototype.slice.call(document.querySelectorAll('.is-sec')).filter(function (c) { return c.checked; }).map(function (c) { return c.value; });
+    var targets = { all: document.getElementById('is-all').checked, sectors: secs, officers: document.getElementById('is-off').checked, uids: Object.keys(GSI.uids) };
+    if (!targets.all && !secs.length && !targets.officers && !targets.uids.length) return toast('حدد الجهة المعنية');
+    if (!(await confirmModal('راح يصدر ويوصل إشعار للمستلمين المحددين. متأكد؟'))) return;
+    try {
+        var r = await api('/api/gs/decisions/issue', { method: 'POST', body: JSON.stringify({ incomingId: GSI.incomingId, kind: document.getElementById('is-kind').value, title: document.getElementById('is-title').value, body: document.getElementById('is-body').value, targets: targets }) });
+        mdModalClose(); toast('✅ صدر برقم ' + r.no + ' ووصل ' + r.recipients + ' مستلم'); gsDecisions();
+    } catch (e) { toast(e.message); }
+}
+var gsPeopleTimer = null;
+async function gsPeople(q) {
+    try {
+        var r = await api('/api/gs/people?q=' + encodeURIComponent(q || ''), { noLock: true });
+        var head = '<div class="card"><input id="gs-pq" placeholder="🔍 ابحث بالاسم / اليونت / رقم البطاقة" value="' + spEsc(q || '') + '" oninput="gsPeopleType(this.value)"></div><div id="gs-plist">';
+        tgBody(head + gsPeopleRows(r.list) + '</div>');
+    } catch (e) { tgErr(e); }
+}
+function gsPeopleRows(list) {
+    return (list || []).map(function (p) {
+        return '<div class="card" style="margin:0 0 8px;"><div class="row"><b>' + spEsc(p.name || '-') + (p.inNow ? ' 🟢' : '') + '</b><span style="font-size:12px;color:var(--muted);">' + spEsc(p.sector) + '</span></div>' +
+            '<div style="font-size:12px;color:var(--muted);margin-top:4px;">' + spEsc(p.rank || '-') + ' • ' + spEsc(p.unit || '-') + ' • النقاط: ' + p.points + ' • 🌴 ' + (p.leave == null ? '-' : p.leave) + ' • ⚠️ ' + p.warns + (p.blocked ? ' • 🚫 موقوف' : '') + ' • ' + spEsc(p.card) + '</div></div>';
+    }).join('') || '<div class="card center" style="color:var(--muted);">لا نتائج</div>';
+}
+function gsPeopleType(q) {
+    clearTimeout(gsPeopleTimer);
+    gsPeopleTimer = setTimeout(async function () {
+        try { var r = await api('/api/gs/people?q=' + encodeURIComponent(q), { noLock: true }); var el = document.getElementById('gs-plist'); if (el) el.innerHTML = gsPeopleRows(r.list); } catch (e) { }
+    }, 350);
+}
+async function gsTop() {
+    try {
+        var r = await api('/api/gs/top', { noLock: true });
+        tgBody(r.sectors.map(function (s) {
+            return '<div class="card"><h3>🏆 ' + spEsc(s.label) + '</h3>' + (s.list.map(function (p, i) { return '<div class="row" style="padding:4px 0;"><span>' + (i + 1) + '. ' + spEsc(p.name) + ' <span style="color:var(--muted);font-size:12px;">' + spEsc(p.rank || '') + '</span></span><b>' + p.points + '</b></div>'; }).join('') || '<div style="color:var(--muted);font-size:13px;">لا بيانات</div>') + '</div>';
+        }).join(''));
+    } catch (e) { tgErr(e); }
+}
+async function gsLog() {
+    try {
+        var r = await api('/api/gs/log', { noLock: true });
+        tgBody('<div class="card">' + (r.list.map(function (l) { return '<div style="padding:6px 0;border-bottom:1px solid var(--border,#334155);font-size:13px;">' + spEsc(l.text) + '<div style="font-size:11px;color:var(--muted);">' + spEsc(l.by || '') + ' • ' + tgDate(l.at) + '</div></div>'; }).join('') || '<div style="color:var(--muted);">السجل فاضي</div>') + '</div>');
+    } catch (e) { tgErr(e); }
+}
+
+/* ---------- تعيين قيادة الإدارة العامة (لوحة كبار المسؤولين > القطاعات) ---------- */
+async function gsLeadLoad() {
+    var box = document.getElementById('gs-lead-box'); if (!box) return;
+    try {
+        var d = await api('/api/senior/gs', { noLock: true });
+        var one = function (role, label, p) {
+            return '<div class="card" style="padding:8px 12px;margin-top:6px;"><div class="row"><span>' + label + ': <b>' + (p ? spEsc(p.name) : '—') + '</b></span><span>' +
+                '<button class="btn sm" data-r="' + role + '" onclick="gsLeadPicker(this.dataset.r)">' + (p ? 'تغيير' : 'تعيين') + '</button>' +
+                (p ? ' <button class="btn danger sm" data-r="' + role + '" onclick="gsLeadRemove(this.dataset.r, \'\')">إزالة</button>' : '') + '</span></div><div id="gs-pk-' + role + '"></div></div>';
+        };
+        box.innerHTML = '<div class="card"><h3>🛡️ الإدارة العامة للأمن العام</h3><div style="color:var(--muted);font-size:12px;margin-bottom:8px;">مسؤولة عن الدوريات وأمن الطرق والمكافحة — لهم لوحة متابعة واستلام البرقيات وإصدار القرارات.</div>' +
+            one('commander', '🎖️ القائد', d.commander) + one('deputy', '🎖️ النائب', d.deputy) +
+            '<div class="card" style="padding:8px 12px;margin-top:6px;"><div class="row"><b>👥 إدارة الأمن العام</b><button class="btn sm" onclick="gsLeadPicker(\'member\')">➕ إضافة</button></div><div id="gs-pk-member"></div>' +
+            (d.members.map(function (m) { return '<div class="row" style="padding:4px 0;"><span>' + spEsc(m.name) + '</span><button class="btn danger sm" data-id="' + m.id + '" onclick="gsLeadRemove(\'member\', this.dataset.id)">إزالة</button></div>'; }).join('') || '<div style="color:var(--muted);font-size:13px;">لا يوجد أعضاء</div>') + '</div></div>';
+    } catch (e) { box.innerHTML = '<div class="card" style="color:#f87171;">' + spEsc(e.message) + '</div>'; }
+}
+function gsLeadPicker(role) {
+    var el = document.getElementById('gs-pk-' + role); if (!el) return;
+    if (el.innerHTML.trim()) { el.innerHTML = ''; return; }
+    el.innerHTML = '<div style="margin-top:8px;"><input placeholder="🔍 ابحث عن اسم الشخص المسجل بالموقع..." data-r="' + role + '" oninput="gsLeadSearch(this.dataset.r, this.value)"><div id="gs-cd-' + role + '"></div></div>';
+}
+var gsLeadTimer = null;
+function gsLeadSearch(role, q) {
+    clearTimeout(gsLeadTimer);
+    gsLeadTimer = setTimeout(async function () {
+        var box = document.getElementById('gs-cd-' + role); if (!box) return;
+        if (!q.trim()) { box.innerHTML = ''; return; }
+        try {
+            var r = await api('/api/senior/personnel?q=' + encodeURIComponent(q), { noLock: true });
+            var ok = r.list.filter(function (p) { return p.registeredName; });
+            box.innerHTML = ok.map(function (p) { return '<div class="row" style="padding:5px 0;"><span style="font-size:13px;">' + spEsc(p.registeredName) + ' <span style="color:var(--muted);font-size:11px;">' + spEsc(p.unit || '-') + ' • ' + spEsc(p.rank || '') + '</span></span><button class="btn sm" data-r="' + role + '" data-id="' + p.discord + '" onclick="gsLeadAssign(this.dataset.r, this.dataset.id)">تعيين</button></div>'; }).join('') || '<div style="font-size:12px;color:var(--muted);">لا نتائج</div>';
+        } catch (e) { box.innerHTML = '<div style="color:#f87171;font-size:12px;">' + spEsc(e.message) + '</div>'; }
+    }, 350);
+}
+async function gsLeadAssign(role, id) {
+    try { await api('/api/senior/gs/assign', { method: 'POST', body: JSON.stringify({ role: role, discordId: id }) }); toast('تم التعيين'); gsLeadLoad(); }
+    catch (e) { toast(e.message); }
+}
+async function gsLeadRemove(role, id) {
+    if (!(await confirmModal('متأكد تبي تزيله؟'))) return;
+    try { await api('/api/senior/gs/remove', { method: 'POST', body: JSON.stringify({ role: role, discordId: id }) }); toast('تم'); gsLeadLoad(); }
+    catch (e) { toast(e.message); }
+}
+
+function tgoCss() {
+    if (document.getElementById('tgo-css')) return;
+    var c = [
+        '#tg-ov{position:fixed;inset:0;z-index:6500;display:flex;align-items:stretch;justify-content:center;background:rgba(2,6,18,.78);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);animation:tgoFade .25s ease}',
+        '.tgo-sheet{position:relative;width:100%;max-width:760px;display:flex;flex-direction:column;background:radial-gradient(900px 380px at 85% -10%,rgba(212,175,55,.16),transparent 60%),radial-gradient(700px 400px at 0% 110%,rgba(59,130,246,.16),transparent 60%),linear-gradient(170deg,#0a1a38,#060f24 70%);animation:tgoUp .35s cubic-bezier(.2,.9,.3,1);direction:rtl;overflow:hidden}',
+        '@media(min-width:800px){#tg-ov{padding:22px 0}.tgo-sheet{border-radius:24px;border:1px solid rgba(212,175,55,.35);box-shadow:0 30px 90px rgba(0,0,0,.6)}}',
+        '.tgo-head{position:relative;flex:0 0 auto;display:flex;align-items:center;gap:12px;padding:calc(14px + env(safe-area-inset-top,0px)) 16px 14px;border-bottom:1px solid rgba(212,175,55,.28);background:linear-gradient(180deg,rgba(212,175,55,.12),transparent)}',
+        '.tgo-seal{width:50px;height:50px;border-radius:50%;flex:0 0 auto;display:flex;align-items:center;justify-content:center;font-size:24px;background:radial-gradient(circle at 35% 30%,#fde68a,#d4af37 55%,#8a6a10);box-shadow:0 0 0 3px #0a1a38,0 0 0 5px rgba(212,175,55,.7),0 8px 22px rgba(212,175,55,.35)}',
+        '.tgo-ttl{font-size:17px;font-weight:900;color:#f5e6b0}',
+        '.tgo-sub{font-size:11.5px;color:#9fb3d9;margin-top:2px}',
+        '.tgo-x{margin-inline-start:auto;width:38px;height:38px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.06);color:#e5e7eb;font-size:17px;cursor:pointer}',
+        '#tg-ov-main{flex:1 1 auto;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:12px 14px calc(22px + env(safe-area-inset-bottom,0px))}',
+        '#tg-ov .tg-tabs{padding:2px 0 12px}',
+        '#tg-ov .tg-tab{border-radius:999px;border:1px solid rgba(212,175,55,.3);background:rgba(255,255,255,.04);color:#e8dfc0;padding:9px 15px}',
+        '#tg-ov .tg-tab.on{background:linear-gradient(135deg,#f5d76e,#d4af37 60%,#b8860b);color:#1b1303;font-weight:800;border-color:transparent;box-shadow:0 6px 18px rgba(212,175,55,.3)}',
+        '#tg-ov .card{background:linear-gradient(160deg,rgba(255,255,255,.055),rgba(255,255,255,.02));border:1px solid rgba(212,175,55,.22);border-radius:16px;box-shadow:0 6px 20px rgba(0,0,0,.25)}',
+        '#tg-ov .tg-official{background:linear-gradient(180deg,#faf4e2,#f1e8cc);color:#2b2112;border:1px solid #cdb26a;outline:3px double rgba(205,178,106,.6);outline-offset:-8px;border-radius:10px;padding:20px 18px;font-family:Amiri,Traditional Arabic,Noto Naskh Arabic,serif;font-size:15.5px;line-height:2.15;box-shadow:inset 0 0 40px rgba(180,140,40,.15)}',
+        '#tg-ov input,#tg-ov textarea,#tg-ov select{font-size:16px}',
+        '.tgo-back{background:rgba(255,255,255,.07);border:1px solid rgba(212,175,55,.3);color:#f5e6b0;border-radius:12px;padding:8px 14px;font-size:13px;cursor:pointer;margin-bottom:10px;font-family:inherit}',
+        '@keyframes tgoFade{from{opacity:0}to{opacity:1}}',
+        '@keyframes tgoUp{from{opacity:0;transform:translateY(40px)}to{opacity:1;transform:none}}',
+        '.tgo-dash{background:linear-gradient(135deg,#8a6a10,#d4af37 55%,#f5d76e)!important;color:#1b1303!important;font-weight:800;border:1px solid rgba(255,243,176,.6)!important;box-shadow:0 4px 14px rgba(212,175,55,.35);position:relative}',
+        '.tgo-dash-badge{display:inline-block;min-width:18px;padding:0 5px;margin-inline-start:6px;border-radius:999px;background:#b91c1c;color:#fff;font-size:11px;line-height:18px;text-align:center}',
+        '.fn-ct-item.fn-ct-circular{border-color:rgba(212,175,55,.6)}',
+        '.cz-ov{position:fixed;inset:0;z-index:100002;display:flex;align-items:center;justify-content:center;padding:18px;background:radial-gradient(circle at 50% 30%,rgba(30,64,175,.3),rgba(3,7,18,.7));backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);animation:czFade .35s ease;touch-action:none;overscroll-behavior:contain}',
+        '.cz-ov.out{opacity:0;transition:opacity .25s}',
+        '.cz-box{position:relative;width:min(460px,100%);max-height:88vh;display:flex;flex-direction:column;border-radius:24px;background:linear-gradient(165deg,#0c2048,#07122a 55%,#0a1a36);box-shadow:0 30px 90px rgba(0,0,0,.65),0 0 70px rgba(59,130,246,.25);animation:czPop .6s cubic-bezier(.2,1.1,.3,1);overflow:hidden;direction:rtl}',
+        '.cz-box:before{content:"";position:absolute;inset:0;border-radius:24px;padding:2px;background:linear-gradient(110deg,#f5d76e,#8a6a10,#fff3b0,#8a6a10,#f5d76e);background-size:300% 100%;animation:czSheen 4s linear infinite;-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none;z-index:3}',
+        '.cz-top{position:relative;flex:0 0 auto;text-align:center;padding:26px 18px 14px;background:linear-gradient(180deg,rgba(212,175,55,.16),transparent),repeating-linear-gradient(135deg,rgba(255,255,255,.025) 0 8px,transparent 8px 16px)}',
+        '.cz-crest{width:82px;height:82px;margin:0 auto 10px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:40px;background:radial-gradient(circle at 35% 30%,#fde68a,#d4af37 55%,#8a6a10);box-shadow:0 0 0 5px #0c2048,0 0 0 7px rgba(212,175,55,.65),0 10px 34px rgba(212,175,55,.5);animation:czPulse 2.4s ease-in-out infinite}',
+        '.cz-kick{font-size:12px;letter-spacing:3px;color:#f5d76e;font-weight:800}',
+        '.cz-sub{font-size:12px;color:#9fb3d9;margin-top:3px}',
+        '.cz-pill{display:inline-block;margin-top:10px;padding:3px 14px;border-radius:999px;border:1px solid rgba(212,175,55,.55);color:#fde68a;font-size:12px;background:rgba(212,175,55,.1)}',
+        '.cz-spark{position:absolute;width:6px;height:6px;border-radius:50%;background:#fde68a;opacity:0;animation:czSpark 3s ease-in-out infinite}',
+        '.cz-body{flex:1 1 auto;overflow-y:auto;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior:contain;padding:6px 20px 10px}',
+        '.cz-title{font-size:21px;font-weight:900;line-height:1.6;text-align:center;color:#fff3b0;text-shadow:0 2px 18px rgba(212,175,55,.45);animation:czRise .6s .25s both}',
+        '.cz-div{text-align:center;color:#d4af37;margin:6px 0 10px;letter-spacing:8px;font-size:10px;animation:czRise .6s .35s both}',
+        '.cz-paper{white-space:pre-wrap;word-break:break-word;line-height:2.05;font-size:15px;color:#e8eefc;background:rgba(255,255,255,.045);border:1px solid rgba(212,175,55,.22);border-radius:14px;padding:14px 16px;animation:czRise .6s .45s both}',
+        '.cz-foot{flex:0 0 auto;padding:12px 20px calc(18px + env(safe-area-inset-bottom,0px));background:linear-gradient(0deg,rgba(6,12,28,.9),transparent)}',
+        '.cz-sign{text-align:center;font-size:12px;color:#9fb3d9;margin-bottom:10px;line-height:1.8}',
+        '.cz-sign b{color:#fde68a;font-size:13px}',
+        '.cz-btn{width:100%;border:0;border-radius:14px;padding:14px;font-size:16px;font-weight:900;font-family:inherit;color:#1a1204;background:linear-gradient(135deg,#fde68a,#d4af37 55%,#f5c542);box-shadow:0 8px 24px rgba(212,175,55,.4);cursor:pointer}',
+        '.cz-btn:active{transform:scale(.98)}',
+        '@keyframes czFade{from{opacity:0}to{opacity:1}}',
+        '@keyframes czPop{0%{opacity:0;transform:scale(.82) translateY(30px)}100%{opacity:1;transform:none}}',
+        '@keyframes czPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}',
+        '@keyframes czSheen{from{background-position:0 0}to{background-position:300% 0}}',
+        '@keyframes czRise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}',
+        '@keyframes czSpark{0%,100%{opacity:0;transform:scale(.4)}50%{opacity:.9;transform:scale(1.2)}}',
+        '.fx-ov{position:fixed;inset:0;z-index:100001;display:flex;align-items:flex-end;justify-content:center;background:rgba(3,8,20,.62);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);animation:fxFade .2s ease}',
+        '.fx-sheet{width:100%;max-width:440px;max-height:92vh;display:flex;flex-direction:column;background:linear-gradient(170deg,#0e2145,#08142b);border-radius:22px 22px 0 0;border:1px solid rgba(148,163,184,.2);border-bottom:none;box-shadow:0 -20px 60px rgba(0,0,0,.55);animation:fxUp .28s cubic-bezier(.2,.9,.3,1);overflow:hidden;direction:rtl}',
+        '@media(min-width:600px){.fx-ov{align-items:center;padding:16px}.fx-sheet{border-radius:22px;border-bottom:1px solid rgba(148,163,184,.2)}}',
+        '.fx-bar{height:4px;flex:0 0 auto;background:linear-gradient(90deg,var(--fx,#3b82f6),transparent)}',
+        '.fx-head{display:flex;align-items:center;gap:12px;padding:16px 18px 6px}',
+        '.fx-ico{width:46px;height:46px;flex:0 0 auto;border-radius:15px;display:flex;align-items:center;justify-content:center;font-size:22px;background:rgba(255,255,255,.07);border:1px solid var(--fx,#3b82f6);box-shadow:0 0 22px -6px var(--fx,#3b82f6)}',
+        '.fx-hb{flex:1 1 auto;min-width:0}',
+        '.fx-title{font-size:16px;font-weight:800;line-height:1.6;color:#f1f5ff;word-break:break-word}',
+        '.fx-hint{font-size:12px;color:#9fb3d9;margin-top:2px}',
+        '.fx-tag{flex:0 0 auto;font-size:11px;padding:3px 10px;border-radius:999px;background:rgba(148,163,184,.16);color:#cbd5e1}',
+        '.fx-tag.req{background:rgba(239,68,68,.16);color:#fca5a5}',
+        '.fx-body{padding:10px 18px 4px;overflow-y:auto;-webkit-overflow-scrolling:touch}',
+        '.fx-chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}',
+        '.fx-chip{padding:8px 13px;border-radius:999px;border:1px solid rgba(148,163,184,.28);background:rgba(255,255,255,.045);color:#dbe7ff;font-size:13px;cursor:pointer;font-family:inherit}',
+        '.fx-chip.on{background:var(--fx,#3b82f6);border-color:transparent;color:#fff;font-weight:700}',
+        '.fx-field{width:100%;box-sizing:border-box;background:rgba(0,0,0,.3);border:1px solid rgba(148,163,184,.28);border-radius:14px;color:#fff;padding:13px 14px;font-size:16px;font-family:inherit;resize:none;margin:0}',
+        '.fx-field:focus{outline:none;border-color:var(--fx,#3b82f6);box-shadow:0 0 0 3px rgba(59,130,246,.18)}',
+        '.fx-num{display:flex;gap:10px;align-items:stretch}',
+        '.fx-num .fx-field{text-align:center;font-size:22px;font-weight:800}',
+        '.fx-step{width:54px;flex:0 0 auto;border-radius:14px;border:1px solid rgba(148,163,184,.3);background:rgba(255,255,255,.06);color:#fff;font-size:24px;cursor:pointer;font-family:inherit}',
+        '.fx-msg{font-size:15px;line-height:1.9;color:#e5ecff;white-space:pre-wrap;padding-bottom:6px}',
+        '.fx-act{display:flex;gap:10px;padding:14px 18px calc(18px + env(safe-area-inset-bottom,0px))}',
+        '.fx-ok{flex:1.4;border:0;border-radius:14px;padding:13px;font-size:15px;font-weight:800;color:#fff;font-family:inherit;cursor:pointer;background:linear-gradient(135deg,var(--fx,#3b82f6),#1d4ed8);box-shadow:0 8px 22px -6px var(--fx,#3b82f6)}',
+        '.fx-ok:disabled{opacity:.4;box-shadow:none;cursor:not-allowed}',
+        '.fx-cancel{flex:1;border-radius:14px;padding:13px;font-size:15px;font-weight:700;color:#dbe7ff;font-family:inherit;cursor:pointer;background:rgba(255,255,255,.06);border:1px solid rgba(148,163,184,.25)}',
+        '@keyframes fxFade{from{opacity:0}to{opacity:1}}',
+        '@keyframes fxUp{from{opacity:0;transform:translateY(40px)}to{opacity:1;transform:none}}',
+        '.gsp-seg{display:flex;gap:6px;margin:8px 0}',
+        '.gsp-seg button{flex:1;padding:10px;border-radius:12px;border:1px solid var(--border,#334155);background:rgba(255,255,255,.05);color:#e5e7eb;font-weight:700;cursor:pointer;font-family:inherit}',
+        '.gsp-seg button.on{background:linear-gradient(135deg,#0369a1,#1d4ed8);border-color:transparent;color:#fff}',
+        '.gsp-seg button.add.on{background:linear-gradient(135deg,#15803d,#22c55e)}',
+        '.gsp-seg button.sub.on{background:linear-gradient(135deg,#b91c1c,#ef4444)}'
+    ].join('');
+    var s = document.createElement('style'); s.id = 'tgo-css'; s.textContent = c;
+    document.head.appendChild(s);
+}
+var FXL = { n: 0, prev: '' };
+function fxLock() { if (FXL.n++ === 0) { FXL.prev = document.body.style.overflow; document.body.style.overflow = 'hidden'; } }
+function fxUnlock() { if (--FXL.n <= 0) { FXL.n = 0; document.body.style.overflow = FXL.prev || ''; } }
+var FX_CHIPS = {
+    reject: ['بيانات ناقصة', 'الصورة غير واضحة', 'مخالف للأنظمة', 'مكرر', 'غير مستوفي الشروط'],
+    promo: ['أداء متميز', 'التزام عالي بالدوام', 'قرار القيادة', 'نقص في الالتزام', 'مخالفات متكررة'],
+    points: ['جهد مميز', 'مكافأة', 'مخالفة', 'تصحيح خطأ']
+};
+function fxKind(m) {
+    if (/عدد النقاط|عدد /.test(m)) return 'num';
+    if (/رفض|إلغاء/.test(m)) return 'reject';
+    if (/ترقية|تنزيل/.test(m)) return 'promo';
+    if (/نقاط/.test(m)) return 'points';
+    return 'text';
+}
+function _fmOpen(msg, opts) {
+    return new Promise(function (resolve) {
+        tgoCss();
+        var old = document.getElementById('fx-ov'); if (old) { old.remove(); fxUnlock(); }
+        opts = opts || {};
+        var raw = String(msg == null ? '' : msg), isP = !!opts.isPrompt;
+        var optional = /اختياري/.test(raw), hint = '';
+        var clean = raw.replace(/\(([^)]*)\)/g, function (m0, g) { if (/اختياري/.test(g)) return ''; hint = hint ? hint + ' • ' + g : g; return ''; }).replace(/\s*[:：]\s*$/, '').replace(/ {2,}/g, ' ').trim();
+        var kind = isP ? fxKind(raw) : (/حذف|إزالة|مسح|إنهاء|إغلاق|حظر|طرد|سحب/.test(raw) ? 'danger' : 'confirm');
+        var meta = { reject: ['🚫', '#ef4444'], promo: ['🎖️', '#22c55e'], points: ['⭐', '#f59e0b'], num: ['🔢', '#38bdf8'], text: ['✍️', '#3b82f6'], danger: ['⚠️', '#ef4444'], confirm: ['❓', '#3b82f6'] }[kind];
+        var ov = fnEl('div', 'fx-ov'); ov.id = 'fx-ov'; ov.style.setProperty('--fx', meta[1]);
+        var sh = fnEl('div', 'fx-sheet'); ov.appendChild(sh);
+        sh.appendChild(fnEl('div', 'fx-bar'));
+        var head = fnEl('div', 'fx-head');
+        head.appendChild(fnEl('div', 'fx-ico', meta[0]));
+        var hb = fnEl('div', 'fx-hb');
+        hb.appendChild(fnEl('div', 'fx-title', isP ? (clean || raw) : (opts.title || 'تأكيد الإجراء')));
+        if (isP && hint) hb.appendChild(fnEl('div', 'fx-hint', hint));
+        head.appendChild(hb);
+        if (isP) head.appendChild(fnEl('span', optional ? 'fx-tag' : 'fx-tag req', optional ? 'اختياري' : 'مطلوب'));
+        sh.appendChild(head);
+        var body = fnEl('div', 'fx-body'); sh.appendChild(body);
+        var fld = null, chipEls = [];
+        if (!isP) body.appendChild(fnEl('div', 'fx-msg', raw));
+        else {
+            var list = FX_CHIPS[kind];
+            if (list) {
+                var cw = fnEl('div', 'fx-chips');
+                list.forEach(function (txt) {
+                    var b = fnEl('button', 'fx-chip', txt); b.type = 'button';
+                    b.onclick = function () {
+                        var v = fld.value.trim();
+                        if (v.indexOf(txt) > -1) v = v.split('،').map(function (x) { return x.trim(); }).filter(function (x) { return x && x !== txt; }).join('، ');
+                        else v = v ? v + '، ' + txt : txt;
+                        fld.value = v; sync();
+                    };
+                    chipEls.push([b, txt]); cw.appendChild(b);
+                });
+                body.appendChild(cw);
+            }
+            if (kind === 'num') {
+                var nw = fnEl('div', 'fx-num');
+                var minus = fnEl('button', 'fx-step', '−'), plus = fnEl('button', 'fx-step', '+');
+                minus.type = 'button'; plus.type = 'button';
+                fld = document.createElement('input'); fld.type = 'number'; fld.inputMode = 'numeric'; fld.min = '0';
+                minus.onclick = function () { fld.value = String(Math.max(0, (parseInt(fld.value, 10) || 0) - 1)); sync(); };
+                plus.onclick = function () { fld.value = String((parseInt(fld.value, 10) || 0) + 1); sync(); };
+                fld.className = 'fx-field';
+                nw.appendChild(plus); nw.appendChild(fld); nw.appendChild(minus); body.appendChild(nw);
+            } else {
+                var single = /اسم|عنوان/.test(raw) && !/سبب|ملاحظ|نص/.test(raw);
+                if (single) { fld = document.createElement('input'); fld.type = 'text'; fld.maxLength = 120; }
+                else { fld = document.createElement('textarea'); fld.rows = 3; fld.maxLength = 500; }
+                fld.className = 'fx-field'; body.appendChild(fld);
+            }
+            fld.value = opts.defaultValue != null ? String(opts.defaultValue) : '';
+            fld.addEventListener('input', sync);
+        }
+        var act = fnEl('div', 'fx-act');
+        var ok = fnEl('button', 'fx-ok', opts.okText || 'تأكيد'); ok.type = 'button';
+        var cancel = fnEl('button', 'fx-cancel', 'إلغاء'); cancel.type = 'button';
+        act.appendChild(ok); act.appendChild(cancel); sh.appendChild(act);
+        function valid() {
+            if (!isP) return true;
+            var v = fld.value.trim();
+            if (kind === 'num') return v !== '' && !isNaN(Number(v)) && Number(v) >= 0;
+            return optional || v.length > 0;
+        }
+        function sync() {
+            ok.disabled = !valid();
+            chipEls.forEach(function (c) { c[0].className = fld.value.indexOf(c[1]) > -1 ? 'fx-chip on' : 'fx-chip'; });
+        }
+        function done(v) {
+            document.removeEventListener('keydown', onKey, true);
+            ov.remove(); fxUnlock(); resolve(v);
+        }
+        function accept() { if (!valid()) return; done(isP ? fld.value.trim() : true); }
+        function dismiss() { done(isP ? null : false); }
+        function onKey(e) {
+            if (e.key === 'Escape') { e.preventDefault(); dismiss(); }
+            else if (e.key === 'Enter' && (!isP || fld.tagName !== 'TEXTAREA' || e.ctrlKey || e.metaKey)) { e.preventDefault(); accept(); }
+        }
+        ok.onclick = accept; cancel.onclick = dismiss;
+        ov.addEventListener('click', function (e) { if (e.target === ov) dismiss(); });
+        document.addEventListener('keydown', onKey, true);
+        document.body.appendChild(ov); fxLock(); sync();
+        setTimeout(function () { try { if (fld) { fld.focus(); if (kind === 'num') fld.select(); } else ok.focus(); } catch (e) { } }, 80);
+    });
+}
+function promptModal(msg, defaultValue) {
+    return _fmOpen(msg, { isPrompt: true, defaultValue: defaultValue, okText: 'تأكيد' });
+}
+function confirmModal(msg) {
+    return _fmOpen(msg, { isPrompt: false, okText: 'متأكد' });
+}
+
+var CZ = { q: [], open: false };
+function fnCircular(n) {
+    CZ.q.push(n);
+    if (!CZ.open) czNext();
+}
+function czChime() {
+    try {
+        var c = fnCtx(); if (!c || c.state !== 'running') return;
+        var now = c.currentTime;
+        [[523.25, 0], [659.25, 0.16], [783.99, 0.32], [1046.5, 0.5]].forEach(function (nt) {
+            var o = c.createOscillator(), g = c.createGain();
+            o.type = 'sine'; o.frequency.value = nt[0];
+            g.gain.setValueAtTime(0.0001, now + nt[1]);
+            g.gain.exponentialRampToValueAtTime(0.18, now + nt[1] + 0.03);
+            g.gain.exponentialRampToValueAtTime(0.0001, now + nt[1] + 0.55);
+            o.connect(g); g.connect(c.destination); o.start(now + nt[1]); o.stop(now + nt[1] + 0.6);
+        });
+    } catch (e) { }
+}
+function czNext() {
+    var n = CZ.q.shift();
+    if (!n) { CZ.open = false; return; }
+    CZ.open = true; tgoCss();
+    var m = n.meta || {};
+    var ov = fnEl('div', 'cz-ov'), box = fnEl('div', 'cz-box');
+    var top = fnEl('div', 'cz-top');
+    [[12, 18, 0], [86, 26, .7], [22, 70, 1.4], [78, 64, 2.1], [50, 8, 1.1]].forEach(function (s) {
+        var sp = fnEl('i', 'cz-spark'); sp.style.left = s[0] + '%'; sp.style.top = s[1] + '%'; sp.style.animationDelay = s[2] + 's'; top.appendChild(sp);
+    });
+    top.appendChild(fnEl('div', 'cz-crest', '📢'));
+    top.appendChild(fnEl('div', 'cz-kick', 'تعميم رسمي عاجل'));
+    top.appendChild(fnEl('div', 'cz-sub', 'الإدارة العامة للأمن العام'));
+    if (m.no) top.appendChild(fnEl('div', 'cz-pill', 'رقم ' + m.no));
+    box.appendChild(top);
+    var body = fnEl('div', 'cz-body');
+    body.appendChild(fnEl('div', 'cz-title', m.title || n.body || 'تعميم جديد'));
+    body.appendChild(fnEl('div', 'cz-div', '◆ ◆ ◆'));
+    body.appendChild(fnEl('div', 'cz-paper', m.body || n.body || ''));
+    box.appendChild(body);
+    var foot = fnEl('div', 'cz-foot');
+    var sign = fnEl('div', 'cz-sign');
+    sign.appendChild(fnEl('b', null, 'قائد الأمن العام'));
+    sign.appendChild(document.createElement('br'));
+    sign.appendChild(document.createTextNode((m.from ? m.from + ' • ' : '') + tgDate(m.at || n.createdAt)));
+    foot.appendChild(sign);
+    var btn = fnEl('button', 'cz-btn', '✅ اطلعت على التعميم'); btn.type = 'button';
+    foot.appendChild(btn); box.appendChild(foot); ov.appendChild(box);
+    document.body.appendChild(ov); fxLock();
+    fnVib([60, 50, 60]); czChime();
+    btn.onclick = function () {
+        btn.disabled = true;
+        fnRead([n.id]);
+        if (m.id) { try { api('/api/tg/decisions/' + m.id + '/read', { method: 'POST', body: '{}', noLock: true }).catch(function () { }); } catch (e) { } }
+        ov.classList.add('out');
+        setTimeout(function () { ov.remove(); fxUnlock(); czNext(); }, 260);
+    };
+    try { btn.focus(); } catch (e) { }
+}
+
+function tgDashBtn() {
+    tgoCss();
+    var m = (ME && ME.tg) ? ME.tg : {};
+    var n = (m.unread || 0) + (m.unreadDec || 0) + (m.hcPending || 0);
+    return '<button class="btn sm tgo-dash" onclick="renderTgPage()">✉️ البرقيات' + (n ? '<span class="tgo-dash-badge">' + n + '</span>' : '') + '</button>';
+}
+function tgOvOpen() {
+    tgoCss();
+    var ov = document.getElementById('tg-ov');
+    if (ov) return ov;
+    ov = document.createElement('div'); ov.id = 'tg-ov';
+    ov.innerHTML = '<div class="tgo-sheet"><div class="tgo-head"><div class="tgo-seal">✉️</div><div><div class="tgo-ttl">مكتب البرقيات الرسمية</div><div class="tgo-sub">الإدارة العامة للأمن العام</div></div><button class="tgo-x" onclick="tgOvClose()" aria-label="إغلاق">✕</button></div><div id="tg-ov-main"></div></div>';
+    ov.addEventListener('click', function (e) { if (e.target === ov) tgOvClose(); });
+    document.body.appendChild(ov); fxLock();
+    return ov;
+}
+function tgOvClose() {
+    var ov = document.getElementById('tg-ov');
+    if (ov) { ov.remove(); fxUnlock(); }
+    tvReset();
+    try { if (typeof refreshMe === 'function') refreshMe().then(function () { try { buildNav(); } catch (e) { } }); } catch (e) { }
+}
+async function renderTgPage(tab) {
+    tgCss(); tvReset(); tgOvOpen();
+    document.getElementById('tg-ov-main').innerHTML = '<div id="tg-tabs" class="tg-tabs"></div><div id="tg-body"><div class="card center" style="color:var(--muted);">جارِ التحميل...</div></div>';
+    try { TGS.me = await api('/api/tg/me', { noLock: true }); } catch (e) { return tgErr(e); }
+    var t = tgTabsList();
+    TGS.tab = (tab && t.some(function (x) { return x[0] === tab; })) ? tab : t[0][0];
+    tgPaintTabs(); tgLoad();
+}
+async function tgOpen(id, role) {
+    tgCss(); tvReset();
+    if (role === 'gs') {
+        TGS.back = "renderGsPanel('tg')";
+        document.getElementById('app').innerHTML = '<div class="card row"><h2>📨 برقية</h2><button class="btn gray sm" onclick="renderGsPanel(\'tg\')">رجوع</button></div><div id="tg-d"><div class="card center" style="color:var(--muted);">جارِ التحميل...</div></div>';
+    } else {
+        var tab = role === 'hc' ? 'hcin' : 'mine';
+        tgOvOpen();
+        document.getElementById('tg-ov-main').innerHTML = '<button class="tgo-back" onclick="renderTgPage(\'' + tab + '\')">‹ رجوع للقائمة</button><div id="tg-d"><div class="card center" style="color:var(--muted);">جارِ التحميل...</div></div>';
+    }
+    tgDetail(id);
+}
+
+var GSP = { meta: null, filter: 'pending', found: [], pick: null, kind: 'points', dir: 'add' };
+function gsPrCard(r) {
+    var col = r.status === 'approved' ? '#22c55e' : r.status === 'rejected' ? '#ef4444' : '#f59e0b';
+    var lab = r.status === 'approved' ? '✅ معتمد' : r.status === 'rejected' ? '❌ مرفوض' : '⏳ بانتظار الاعتماد';
+    var what = r.kind === 'rank'
+        ? (r.up ? '🎖️ ترقية' : '⬇️ تنزيل') + ' إلى <b>' + spEsc(r.toRank) + '</b>'
+        : (r.delta >= 0 ? '➕ إضافة' : '➖ خصم') + ' <b>' + Math.abs(r.delta) + '</b> نقطة';
+    var h = '<div class="card" style="margin:0 0 8px;border-right:4px solid ' + col + ';">' +
+        '<div class="row"><b>#' + r.no + ' — ' + spEsc(r.targetName) + '</b><span class="tg-pill" style="background:' + col + '33;color:' + col + ';">' + lab + '</span></div>' +
+        '<div style="font-size:12px;color:var(--muted);margin-top:4px;">' + spEsc(r.targetRank || '-') + ' • ' + spEsc(r.targetUnit || '-') + ' • ' + spEsc(r.targetSector || '-') + '</div>' +
+        '<div style="margin-top:8px;font-size:14px;">' + what + '</div>' +
+        '<div style="font-size:13px;margin-top:6px;white-space:pre-wrap;">📝 ' + spEsc(r.reason) + '</div>' +
+        '<div style="font-size:11px;color:var(--muted);margin-top:6px;">رفعه: ' + spEsc(r.byName) + ' (' + spEsc(r.byRole) + ') • ' + tgDate(r.createdAt) + '</div>';
+    if (r.status !== 'pending' && r.decidedByName) h += '<div style="font-size:11px;color:var(--muted);">' + (r.status === 'approved' ? 'اعتمده' : 'رفضه') + ': ' + spEsc(r.decidedByName) + ' • ' + tgDate(r.decidedAt) + '</div>';
+    if (r.status === 'rejected' && r.rejectReason) h += '<div style="font-size:12px;color:#fca5a5;margin-top:4px;">سبب الرفض: ' + spEsc(r.rejectReason) + '</div>';
+    if (r.status === 'pending') {
+        var b = '';
+        if (GSP.meta && GSP.meta.canApprove) b += '<button class="btn sm" data-id="' + r.id + '" onclick="gsPrDecide(this.dataset.id, true)">✅ اعتماد</button><button class="btn danger sm" data-id="' + r.id + '" onclick="gsPrDecide(this.dataset.id, false)">❌ رفض</button>';
+        if (r.mine) b += '<button class="btn gray sm" data-id="' + r.id + '" onclick="gsPrCancel(this.dataset.id)">🗑️ سحب الطلب</button>';
+        if (b) h += '<div class="row" style="gap:6px;margin-top:8px;justify-content:flex-start;flex-wrap:wrap;">' + b + '</div>';
+    }
+    return h + '</div>';
+}
+async function gsPr(filter) {
+    if (filter !== undefined) GSP.filter = filter;
+    try {
+        if (!GSP.meta) GSP.meta = await api('/api/gs/pr/meta', { noLock: true });
+        var r = await api('/api/gs/pr/list?status=' + encodeURIComponent(GSP.filter || ''), { noLock: true });
+        var chips = [['pending', '⏳ بانتظار الاعتماد'], ['approved', '✅ معتمدة'], ['rejected', '❌ مرفوضة'], ['', 'الكل']].map(function (c) {
+            return '<button class="tg-tab' + (c[0] === (GSP.filter || '') ? ' on' : '') + '" data-f="' + c[0] + '" onclick="gsPr(this.dataset.f)">' + c[1] + (c[0] === 'pending' && r.pending ? ' (' + r.pending + ')' : '') + '</button>';
+        }).join('');
+        var head = '<div class="card row"><b>⭐ طلبات النقاط والرتب</b>' + (GSP.meta.canSubmit ? '<button class="btn sm" onclick="gsPrForm()">➕ طلب جديد</button>' : '') + '</div>';
+        var note = GSP.meta.canApprove ? '' : '<div class="card" style="font-size:12px;color:var(--muted);">طلباتك تنرسل لقائد الأمن العام أو نائبه للاعتماد، وتنفّذ بعد موافقتهم.</div>';
+        tgBody(head + note + '<div class="tg-tabs">' + chips + '</div>' + ((r.list || []).map(gsPrCard).join('') || '<div class="card center" style="color:var(--muted);">لا توجد طلبات</div>'));
+    } catch (e) { tgErr(e); }
+}
+async function gsPrDecide(id, approve) {
+    var reason = '';
+    if (approve) { if (!(await confirmModal('متأكد تعتمد هذا الطلب؟ راح ينفّذ مباشرة.'))) return; }
+    else { reason = await promptModal('اكتب سبب الرفض:'); if (!reason) return; }
+    try {
+        await api('/api/gs/pr/' + id + '/decide', { method: 'POST', body: JSON.stringify({ approve: approve, reason: reason }) });
+        toast(approve ? '✅ تم الاعتماد والتنفيذ' : 'تم رفض الطلب'); gsPr();
+    } catch (e) { toast(e.message); }
+}
+async function gsPrCancel(id) {
+    if (!(await confirmModal('متأكد تبي تسحب هذا الطلب؟'))) return;
+    try { await api('/api/gs/pr/' + id + '/cancel', { method: 'POST', body: '{}' }); toast('تم سحب الطلب'); gsPr(); }
+    catch (e) { toast(e.message); }
+}
+async function gsPrForm() {
+    try { if (!GSP.meta) GSP.meta = await api('/api/gs/pr/meta', { noLock: true }); } catch (e) { return toast(e.message); }
+    GSP.pick = null; GSP.kind = 'points'; GSP.dir = 'add'; GSP.found = [];
+    var ranks = GSP.meta.ranks.map(function (r) { return [r, r]; });
+    mdModal('<h3>⭐ طلب جديد</h3>' +
+        '<div class="gsp-seg"><button id="gsp-k-points" class="on" onclick="gsPrKind(\'points\')">⭐ نقاط</button><button id="gsp-k-rank" onclick="gsPrKind(\'rank\')">🎖️ ترقية / تنزيل رتبة</button></div>' +
+        '<label>الفرد</label><input id="gsp-q" placeholder="🔍 ابحث بالاسم / اليونت" oninput="gsPrFind(this.value)"><div id="gsp-res"></div><div id="gsp-picked" style="font-size:13px;margin:6px 0;color:#4ade80;"></div>' +
+        '<div id="gsp-sec-points"><label>النوع والعدد</label><div class="gsp-seg"><button id="gsp-d-add" class="add on" onclick="gsPrDir(\'add\')">➕ زيادة</button><button id="gsp-d-sub" class="sub" onclick="gsPrDir(\'sub\')">➖ خصم</button></div><input id="gsp-amt" type="number" inputmode="numeric" min="1" max="500" placeholder="عدد النقاط"></div>' +
+        '<div id="gsp-sec-rank" style="display:none;"><label>الرتبة الجديدة</label>' + csHtml('gsp-rank', ranks, ranks[0][0]) + '</div>' +
+        '<label>السبب</label><textarea id="gsp-reason" rows="3" maxlength="500" placeholder="اكتب سبب الطلب"></textarea>' +
+        '<div style="font-size:12px;color:var(--muted);margin:6px 0;">' + (GSP.meta.canApprove ? 'بصفتك قيادة، الطلب ينفّذ مباشرة.' : 'الطلب ينرسل لقائد الأمن العام أو نائبه، وينفّذ بعد اعتمادهم.') + '</div>' +
+        '<div class="row" style="gap:8px;"><button class="btn" onclick="gsPrSubmit()">' + (GSP.meta.canApprove ? '✅ تنفيذ' : '📤 رفع للاعتماد') + '</button><button class="btn gray" onclick="mdModalClose()">إلغاء</button></div>');
+}
+function gsPrKind(k) {
+    GSP.kind = k;
+    var a = document.getElementById('gsp-k-points'), b = document.getElementById('gsp-k-rank');
+    if (a) a.className = k === 'points' ? 'on' : ''; if (b) b.className = k === 'rank' ? 'on' : '';
+    var sp = document.getElementById('gsp-sec-points'), sr = document.getElementById('gsp-sec-rank');
+    if (sp) sp.style.display = k === 'points' ? 'block' : 'none';
+    if (sr) sr.style.display = k === 'rank' ? 'block' : 'none';
+}
+function gsPrDir(d) {
+    GSP.dir = d;
+    var a = document.getElementById('gsp-d-add'), b = document.getElementById('gsp-d-sub');
+    if (a) a.className = d === 'add' ? 'add on' : 'add'; if (b) b.className = d === 'sub' ? 'sub on' : 'sub';
+}
+var gsPrTimer = null;
+function gsPrFind(q) {
+    clearTimeout(gsPrTimer);
+    gsPrTimer = setTimeout(async function () {
+        var box = document.getElementById('gsp-res'); if (!box) return;
+        if (!q.trim()) { box.innerHTML = ''; return; }
+        try {
+            var r = await api('/api/gs/people?q=' + encodeURIComponent(q), { noLock: true });
+            GSP.found = r.list || [];
+            box.innerHTML = GSP.found.map(function (p, i) {
+                return '<div class="row" style="padding:5px 0;"><span style="font-size:13px;">' + spEsc(p.name) + ' <span style="color:var(--muted);font-size:11px;">' + spEsc(p.rank || '') + ' • ' + spEsc(p.unit || '-') + ' • ' + p.points + ' نقطة</span></span><button class="btn sm" data-i="' + i + '" onclick="gsPrPick(this.dataset.i)">اختيار</button></div>';
+            }).join('') || '<div style="font-size:12px;color:var(--muted);">لا نتائج</div>';
+        } catch (e) { box.innerHTML = ''; }
+    }, 350);
+}
+function gsPrPick(i) {
+    var p = GSP.found[parseInt(i, 10)]; if (!p) return;
+    GSP.pick = p;
+    var el = document.getElementById('gsp-picked'); if (el) el.textContent = '✅ المحدد: ' + p.name + ' — ' + (p.rank || '-') + ' — ' + p.points + ' نقطة';
+    var box = document.getElementById('gsp-res'); if (box) box.innerHTML = '';
+    var ranks = GSP.meta.ranks, idx = ranks.indexOf(p.rank);
+    csSet('gsp-rank', ranks[Math.min(idx + 1, ranks.length - 1)]);
+}
+async function gsPrSubmit() {
+    if (!GSP.pick) return toast('اختر الفرد');
+    var reason = (document.getElementById('gsp-reason').value || '').trim();
+    if (reason.length < 3) return toast('اكتب السبب');
+    var payload = { kind: GSP.kind, targetUid: GSP.pick.id, reason: reason };
+    if (GSP.kind === 'points') {
+        var amt = parseInt(document.getElementById('gsp-amt').value, 10);
+        if (!amt || amt < 1) return toast('اكتب عدد النقاط');
+        payload.delta = GSP.dir === 'sub' ? -amt : amt;
+    } else {
+        payload.toRank = document.getElementById('gsp-rank').value;
+        if (payload.toRank === GSP.pick.rank) return toast('هذي رتبته الحالية');
+    }
+    try {
+        var r = await api('/api/gs/pr/submit', { method: 'POST', body: JSON.stringify(payload) });
+        mdModalClose();
+        toast(r.applied ? '✅ تم التنفيذ' : '📤 انرسل للاعتماد برقم ' + r.no);
+        GSS.tab = 'pr'; gsPaintTabs(); gsPr('pending');
+    } catch (e) { toast(e.message); }
+}
+
+try { tgoCss(); } catch (e) { }
 
 `;
 
