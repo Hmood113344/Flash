@@ -19907,7 +19907,7 @@ async function certIssue(kind) {
     } catch (e) { toast(e.message); }
 }
 async function certRevoke(code) {
-    if (!confirm('تأكد: سحب هذي الشهادة من ملف العسكري؟ (بتظهر "ملغاة" عند مسح الباركود)')) return;
+    if (!(await confirmModal('تأكد: سحب هذي الشهادة من ملف العسكري؟ (بتظهر "ملغاة" عند مسح الباركود)'))) return;
     try {
         await api('/api/certs/' + encodeURIComponent(code) + '/revoke', { method: 'POST' });
         toast('تم سحب الشهادة');
@@ -21527,7 +21527,7 @@ async function cpReview(uid, ok) {
     } catch (e) { toast(e.message || 'صار خطأ'); }
 }
 async function cpDelete(uid) {
-    if (!confirm('تأكد: حذف صورة هذي البطاقة؟ بترجع البطاقة بدون صورة.')) return;
+    if (!(await confirmModal('تأكد: حذف صورة هذي البطاقة؟ بترجع البطاقة بدون صورة.'))) return;
     try {
         await api('/api/card-photos/' + encodeURIComponent(uid) + '/delete', { method: 'POST', body: JSON.stringify({}) });
         toast('تم حذف الصورة');
@@ -21579,7 +21579,7 @@ async function cardCtl(uid, revoke) {
             await api('/api/card-control/' + encodeURIComponent(uid) + '/revoke', { method: 'POST', body: JSON.stringify({ reason: String(reason) }) });
             toast('تم إلغاء البطاقة');
         } else {
-            if (!confirm('إعادة تفعيل هذي البطاقة؟')) return;
+            if (!(await confirmModal('إعادة تفعيل هذي البطاقة؟'))) return;
             await api('/api/card-control/' + encodeURIComponent(uid) + '/restore', { method: 'POST', body: JSON.stringify({}) });
             toast('تمت إعادة تفعيل البطاقة ✅');
         }
@@ -27123,7 +27123,7 @@ async function mdNotices() {
 async function mdNoticeSend() {
     try { await api('/api/media/notices', { method: 'POST', body: JSON.stringify({ title: document.getElementById('md-n-t').value, body: document.getElementById('md-n-b').value }) }); toast('✅ تم النشر'); mdNotices(); } catch (e) { toast(e.message); }
 }
-async function mdNoticeDel(id) { if (!confirm('حذف التعميم؟')) return; try { await api('/api/media/notices/' + id, { method: 'DELETE' }); mdNotices(); } catch (e) { toast(e.message); } }
+async function mdNoticeDel(id) { if (!(await confirmModal('حذف التعميم؟'))) return; try { await api('/api/media/notices/' + id, { method: 'DELETE' }); mdNotices(); } catch (e) { toast(e.message); } }
 async function mdLog() {
     try {
         var d = await api('/api/media/log');
@@ -27281,7 +27281,7 @@ async function mdDesEdit(id) {
         mdDesAsk();
     } catch (e) { toast(e.message); }
 }
-async function mdDesDel(id) { if (!confirm('حذف هذا التصميم؟')) return; try { await api('/api/media/designs/' + id, { method: 'DELETE' }); mdGo('des'); } catch (e) { toast(e.message); } }
+async function mdDesDel(id) { if (!(await confirmModal('حذف هذا التصميم؟'))) return; try { await api('/api/media/designs/' + id, { method: 'DELETE' }); mdGo('des'); } catch (e) { toast(e.message); } }
 
 /* ---------------- غرفة التحكم (المالك): هيئة الإعلام ---------------- */
 async function flCmdMediaRanks() {
@@ -27303,7 +27303,7 @@ async function flCmdMediaRankAdd() {
     try { await api('/api/owner/media-ranks', { method: 'POST', body: JSON.stringify({ name: v }), noLock: true }); flCmdMediaRanks(); } catch (e) { toast(e.message); }
 }
 async function flCmdMediaRankDel(id) {
-    if (!confirm('حذف الرتبة؟ تنشال من كل من يحملها.')) return;
+    if (!(await confirmModal('حذف الرتبة؟ تنشال من كل من يحملها.'))) return;
     try { await api('/api/owner/media-ranks/' + id, { method: 'DELETE', noLock: true }); flCmdMediaRanks(); } catch (e) { toast(e.message); }
 }
 async function flCmdMedia() {
@@ -27861,6 +27861,18 @@ async function gsPrApply(r, actorId, actorName) {
 app.get("/api/gs/pr/meta", gsAuth, async (req, res) => {
     res.json({ ranks: CONFIG.MILITARY_RANKS, canSubmit: !!req.gs.isGS, canApprove: !!req.gs.isLeader, role: gsRoleLabel(req.gs) });
 });
+app.get("/api/gs/pr/find", gsAuth, async (req, res) => {
+    try {
+        if (!req.gs.isGS) return res.status(403).json({ error: "غير مصرح" });
+        const q = String(req.query.q || "").trim().slice(0, 40);
+        if (!q) return res.json({ list: [] });
+        const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        const list = await Personnel.find({ registeredName: { $exists: true, $ne: null }, $or: [{ registeredName: re }, { unit: re }, { discordTag: re }, { cardNumber: re }] }, { registeredName: 1, rank: 1, unit: 1, points: 1, discord: 1 }).sort({ points: -1 }).limit(30).lean();
+        const accs = await Account.find({ uid: { $in: list.map(p => p.discord) } }, { uid: 1, sector: 1 }).lean();
+        const secOf = {}; accs.forEach(a => { secOf[a.uid] = a.sector; });
+        res.json({ list: list.map(p => ({ id: p.discord, name: p.registeredName, rank: p.rank, unit: p.unit, sector: CONFIG.SECTORS[secOf[p.discord]] || "-", points: p.points || 0 })) });
+    } catch (e) { res.json({ list: [] }); }
+});
 app.get("/api/gs/pr/list", gsAuth, async (req, res) => {
     try {
         const st = String(req.query.status || "");
@@ -27884,8 +27896,7 @@ app.post("/api/gs/pr/submit", gsAuth, async (req, res) => {
         if (!targetUid) return res.status(400).json({ error: "حدد الفرد" });
         if (targetUid === req.user.id) return res.status(400).json({ error: "ما تقدر تعدّل نقاطك أو رتبتك بنفسك" });
         if (reason.length < 3) return res.status(400).json({ error: "اكتب السبب" });
-        const acc = await Account.findOne({ uid: targetUid, status: "approved", sector: { $in: GS_SECTOR_KEYS } }, { uid: 1, sector: 1 }).lean();
-        if (!acc) return res.status(400).json({ error: "الفرد لازم يكون من الدوريات أو أمن الطرق أو المكافحة" });
+        const acc = await Account.findOne({ uid: targetUid }, { uid: 1, sector: 1 }).lean();
         const p = await Personnel.findOne({ discord: targetUid }, { registeredName: 1, rank: 1, unit: 1, points: 1 }).lean();
         if (!p || !p.registeredName) return res.status(400).json({ error: "الفرد غير مسجل بالموقع" });
         let delta = 0, toRank = null;
@@ -27904,7 +27915,7 @@ app.post("/api/gs/pr/submit", gsAuth, async (req, res) => {
         }
         const byName = await mediaName(req.user.id);
         const no = await gsNextNo("pr");
-        const r = await GsPointsReq.create({ no, kind, targetUid, targetName: p.registeredName, targetRank: p.rank, targetUnit: p.unit, targetSector: CONFIG.SECTORS[acc.sector] || "-", delta, toRank, reason, byId: req.user.id, byName, byRole: gsRoleLabel(req.gs) });
+        const r = await GsPointsReq.create({ no, kind, targetUid, targetName: p.registeredName, targetRank: p.rank, targetUnit: p.unit, targetSector: (acc && CONFIG.SECTORS[acc.sector]) || "-", delta, toRank, reason, byId: req.user.id, byName, byRole: gsRoleLabel(req.gs) });
         await gsLog("points", "رفع طلب رقم " + no + ": " + gsPrWhat(r), req.user.id, byName, no);
         if (req.gs.isLeader) {
             const out = await gsPrApply(r, req.user.id, byName);
@@ -28825,7 +28836,7 @@ async function gsPrForm() {
     var ranks = GSP.meta.ranks.map(function (r) { return [r, r]; });
     mdModal('<h3>⭐ طلب جديد</h3>' +
         '<div class="gsp-seg"><button id="gsp-k-points" class="on" onclick="gsPrKind(\'points\')">⭐ نقاط</button><button id="gsp-k-rank" onclick="gsPrKind(\'rank\')">🎖️ ترقية / تنزيل رتبة</button></div>' +
-        '<label>الفرد</label><input id="gsp-q" placeholder="🔍 ابحث بالاسم / اليونت" oninput="gsPrFind(this.value)"><div id="gsp-res"></div><div id="gsp-picked" style="font-size:13px;margin:6px 0;color:#4ade80;"></div>' +
+        '<label>الفرد (أي عسكري بالموقع)</label><input id="gsp-q" placeholder="🔍 ابحث بالاسم / اليونت / الكرت" oninput="gsPrFind(this.value)"><div id="gsp-res"></div><div id="gsp-picked" style="font-size:13px;margin:6px 0;color:#4ade80;"></div>' +
         '<div id="gsp-sec-points"><label>النوع والعدد</label><div class="gsp-seg"><button id="gsp-d-add" class="add on" onclick="gsPrDir(\'add\')">➕ زيادة</button><button id="gsp-d-sub" class="sub" onclick="gsPrDir(\'sub\')">➖ خصم</button></div><input id="gsp-amt" type="number" inputmode="numeric" min="1" max="500" placeholder="عدد النقاط"></div>' +
         '<div id="gsp-sec-rank" style="display:none;"><label>الرتبة الجديدة</label>' + csHtml('gsp-rank', ranks, ranks[0][0]) + '</div>' +
         '<label>السبب</label><textarea id="gsp-reason" rows="3" maxlength="500" placeholder="اكتب سبب الطلب"></textarea>' +
@@ -28852,7 +28863,7 @@ function gsPrFind(q) {
         var box = document.getElementById('gsp-res'); if (!box) return;
         if (!q.trim()) { box.innerHTML = ''; return; }
         try {
-            var r = await api('/api/gs/people?q=' + encodeURIComponent(q), { noLock: true });
+            var r = await api('/api/gs/pr/find?q=' + encodeURIComponent(q), { noLock: true });
             GSP.found = r.list || [];
             box.innerHTML = GSP.found.map(function (p, i) {
                 return '<div class="row" style="padding:5px 0;"><span style="font-size:13px;">' + spEsc(p.name) + ' <span style="color:var(--muted);font-size:11px;">' + spEsc(p.rank || '') + ' • ' + spEsc(p.unit || '-') + ' • ' + p.points + ' نقطة</span></span><button class="btn sm" data-i="' + i + '" onclick="gsPrPick(this.dataset.i)">اختيار</button></div>';
