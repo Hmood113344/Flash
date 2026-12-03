@@ -26292,10 +26292,22 @@ const MediaDesign = mongoose.model("MediaDesign", new mongoose.Schema({
 const MediaSnap = mongoose.model("MediaSnap", new mongoose.Schema({
     uid: { type: String, index: true }, name: String, sector: String, sectorLabel: String,
     hasDesign: { type: Boolean, default: false }, designId: { type: String, default: null }, caption: { type: String, default: "" },
+    extraImages: { type: [String], default: [] }, videoIds: { type: [String], default: [] }, imgCount: { type: Number, default: 1 },
+    mention: { type: mongoose.Schema.Types.Mixed, default: null },
     image: String, status: { type: String, enum: ["pending", "approved", "rejected"], default: "pending", index: true },
     points: { type: Number, default: 0 }, weekPick: { type: Boolean, default: false }, rejectReason: { type: String, default: null },
     reviewedBy: String, reviewedByName: String, reviewedAt: Date, createdAt: { type: Date, default: Date.now, index: true },
 }));
+const MEDIA_IMG_MAX = 10, MEDIA_VID_MAX = 4, MEDIA_VID_BYTES = 10 * 1024 * 1024, MEDIA_MENTION_ROLES_MAX = 10;
+const MediaVideo = mongoose.model("MediaVideo", (() => {
+    const sc = new mongoose.Schema({
+        uid: { type: String, index: true }, name: String, mime: String, size: Number, data: Buffer,
+        snapId: { type: String, default: null }, used: { type: Boolean, default: false },
+        createdAt: { type: Date, default: Date.now },
+    });
+    sc.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 86400 });
+    return sc;
+})());
 const MediaNotice = mongoose.model("MediaNotice", new mongoose.Schema({
     title: String, body: String, createdBy: String, createdByName: String, createdAt: { type: Date, default: Date.now },
 }));
@@ -26509,17 +26521,37 @@ app.post("/api/media/snaps", mediaAuth, async (req, res) => {
     try {
         const sector = String(req.body.sector || "");
         if (!CONFIG.SECTORS[sector]) return res.status(400).json({ error: "اختر القطاع من القائمة" });
-        const image = mediaDataUrl(req.body.image, "jpeg|png|webp", 5500000);
-        if (!image) return res.status(400).json({ error: "ضع صورة صحيحة (حجمها أقل من 4MB)" });
+        const imgsIn = Array.isArray(req.body.images) ? req.body.images : (req.body.image ? [req.body.image] : []);
+        if (imgsIn.length > MEDIA_IMG_MAX) return res.status(400).json({ error: "أقصى حد " + MEDIA_IMG_MAX + " صور بالدفعة" });
+        const images = []; let totalLen = 0;
+        for (const x of imgsIn) {
+            const d = mediaDataUrl(x, "jpeg|png|webp", 3000000);
+            if (!d) return res.status(400).json({ error: "إحدى الصور غير صحيحة أو كبيرة" });
+            totalLen += d.length; images.push(d);
+        }
+        if (totalLen > 7300000) return res.status(400).json({ error: "حجم الصور كبير، قلّل عددها" });
+        const vidIn = Array.isArray(req.body.videoIds) ? Array.from(new Set(req.body.videoIds.map(String))).filter(x => mongoose.Types.ObjectId.isValid(x)) : [];
+        if (vidIn.length > MEDIA_VID_MAX) return res.status(400).json({ error: "أقصى حد " + MEDIA_VID_MAX + " فيديوهات" });
+        let videoIds = [];
+        if (vidIn.length) {
+            const vs = await MediaVideo.find({ _id: { $in: vidIn }, uid: req.user.id, used: false }, { _id: 1 }).lean();
+            if (vs.length !== vidIn.length) return res.status(400).json({ error: "أحد الفيديوهات غير موجود، ارفعه من جديد" });
+            videoIds = vs.map(v => String(v._id));
+        }
+        if (!images.length && !videoIds.length) return res.status(400).json({ error: "ضع صورة أو فيديو" });
+        const mr = req.body.mention;
+        if (mr && mr.mode === "roles" && Array.isArray(mr.roles) && mr.roles.length > MEDIA_MENTION_ROLES_MAX) return res.status(400).json({ error: "أقصى حد " + MEDIA_MENTION_ROLES_MAX + " رتب بالمنشن" });
+        const mention = await mediaParseMention(mr);
         if ((await MediaSnap.countDocuments({ uid: req.user.id, status: "pending" })) >= 8) return res.status(429).json({ error: "عندك 8 سنابات بانتظار المراجعة، انتظر القائد يراجعها" });
         const name = await mediaName(req.user.id);
         const isLead = !!(req.mr.isCommander || req.mr.isDeputy || req.mr.isPO);
         const s = await MediaSnap.create(Object.assign({
             uid: req.user.id, name, sector, sectorLabel: CONFIG.SECTORS[sector], hasDesign: !!req.body.hasDesign,
-            designId: req.body.designId ? String(req.body.designId).slice(0, 40) : null, caption: String(req.body.caption || "").trim().slice(0, 400), image,
+            designId: req.body.designId ? String(req.body.designId).slice(0, 40) : null, caption: String(req.body.caption || "").trim().slice(0, 1500), image: images[0] || null, extraImages: images.slice(1), imgCount: images.length, videoIds, mention,
         }, isLead ? { status: "approved", points: 0, reviewedBy: req.user.id, reviewedByName: name, reviewedAt: new Date() } : {}));
+        if (videoIds.length) await MediaVideo.updateMany({ _id: { $in: videoIds } }, { $set: { used: true, snapId: String(s._id) } });
         if (isLead) {
-            postApprovedSnap(s._id).catch(() => {});
+            postApprovedBatch(s._id).catch(() => {});
             await mediaLog({ kind: "snap", uid: req.user.id, name, reason: "نشر سناب (قيادة) — " + CONFIG.SECTORS[sector], byId: req.user.id, byName: name });
             return res.json({ ok: true, id: String(s._id), auto: true });
         }
@@ -26530,21 +26562,22 @@ app.post("/api/media/snaps", mediaAuth, async (req, res) => {
     } catch (e) { console.error("❌ /api/media/snaps:", e.message); res.status(500).json({ error: "تعذر إرسال السناب" }); }
 });
 app.get("/api/media/snaps/mine", mediaAuth, async (req, res) => {
-    const list = await MediaSnap.find({ uid: req.user.id }, { image: 0 }).sort({ createdAt: -1 }).limit(60).lean();
-    res.json({ list: list.map(s => ({ id: String(s._id), sector: s.sectorLabel, hasDesign: s.hasDesign, caption: s.caption, status: s.status, points: s.points, rejectReason: s.rejectReason, at: s.createdAt })) });
+    const list = await MediaSnap.find({ uid: req.user.id }, { image: 0, extraImages: 0 }).sort({ createdAt: -1 }).limit(60).lean();
+    res.json({ list: list.map(s => ({ id: String(s._id), sector: s.sectorLabel, hasDesign: s.hasDesign, caption: s.caption, status: s.status, points: s.points, rejectReason: s.rejectReason, at: s.createdAt, imgs: s.imgCount == null ? 1 : s.imgCount, vids: (s.videoIds || []).length, mention: mediaMentionLabel(s.mention) })) });
 });
 app.get("/api/media/snaps/pending", mediaLeaderAuth, async (req, res) => {
-    const pending = await MediaSnap.find({ status: "pending" }, { image: 0 }).sort({ createdAt: 1 }).limit(60).lean();
-    const done = await MediaSnap.find({ status: { $ne: "pending" } }, { image: 0 }).sort({ reviewedAt: -1 }).limit(25).lean();
-    const m = s => ({ id: String(s._id), uid: s.uid, name: s.name, sector: s.sectorLabel, hasDesign: s.hasDesign, caption: s.caption, status: s.status, points: s.points, week: !!s.weekPick, rejectReason: s.rejectReason, by: s.reviewedByName, at: s.createdAt });
+    const pending = await MediaSnap.find({ status: "pending" }, { image: 0, extraImages: 0 }).sort({ createdAt: 1 }).limit(60).lean();
+    const done = await MediaSnap.find({ status: { $ne: "pending" } }, { image: 0, extraImages: 0 }).sort({ reviewedAt: -1 }).limit(25).lean();
+    const m = s => ({ id: String(s._id), uid: s.uid, name: s.name, sector: s.sectorLabel, hasDesign: s.hasDesign, caption: s.caption, status: s.status, points: s.points, week: !!s.weekPick, rejectReason: s.rejectReason, by: s.reviewedByName, at: s.createdAt, imgs: s.imgCount == null ? 1 : s.imgCount, vids: (s.videoIds || []).length, mention: mediaMentionLabel(s.mention) });
     res.json({ pending: pending.map(m), done: done.map(m), defaultPoints: MEDIA_SNAP_DEFAULT_POINTS });
 });
 app.get("/api/media/snaps/:id/img", mediaAuth, async (req, res) => {
     try {
-        const s = await MediaSnap.findById(req.params.id, { image: 1, uid: 1 }).lean();
+        const s = await MediaSnap.findById(req.params.id, { image: 1, extraImages: 1, uid: 1 }).lean();
         if (!s) return res.status(404).end();
         if (s.uid !== req.user.id && !req.mr.isLeader) return res.status(403).end();
-        mediaSendImg(res, s.image);
+        const i = Math.max(0, parseInt(req.query.i, 10) || 0);
+        mediaSendImg(res, i === 0 ? s.image : (s.extraImages || [])[i - 1]);
     } catch (e) { res.status(404).end(); }
 });
 const SnapBotJob = (() => {
@@ -26564,6 +26597,101 @@ async function postApprovedSnap(snapId, title) {
         await SnapBotJob.create({ type: "send_snap", data: { image: s.image, title: title || null } });
     } catch (e) { console.error("❌ تجهيز السناب للبوت:", e.message); }
 }
+app.get("/api/media/snaps/:id/video/:n", mediaAuth, async (req, res) => {
+    try {
+        const s = await MediaSnap.findById(req.params.id, { videoIds: 1, uid: 1 }).lean();
+        if (!s) return res.status(404).end();
+        if (s.uid !== req.user.id && !req.mr.isLeader) return res.status(403).end();
+        const vid = (s.videoIds || [])[parseInt(req.params.n, 10)];
+        const v = vid ? await MediaVideo.findById(vid) : null;
+        if (!v) return res.status(404).end();
+        res.set("Content-Type", v.mime); res.set("Cache-Control", "private, max-age=300");
+        res.end(v.data);
+    } catch (e) { res.status(404).end(); }
+});
+app.post("/api/media/video", mediaAuth, express.raw({ type: "*/*", limit: "11mb" }), async (req, res) => {
+    try {
+        if (!req.mr.isMedia) return res.status(403).json({ error: "الرفع لأعضاء الهيئة الإعلامية فقط" });
+        const buf = req.body;
+        if (!Buffer.isBuffer(buf) || !buf.length) return res.status(400).json({ error: "الفيديو فاضي" });
+        if (buf.length > MEDIA_VID_BYTES) return res.status(413).json({ error: "الفيديو أكبر من 10MB" });
+        const mime = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+        if (!/^video\/(mp4|quicktime|webm|x-matroska)$/.test(mime)) return res.status(400).json({ error: "صيغة الفيديو غير مدعومة (mp4 / mov / webm)" });
+        if ((await MediaVideo.countDocuments({ uid: req.user.id, used: false })) >= 8) return res.status(429).json({ error: "عندك فيديوهات مرفوعة كثيرة بدون نشر" });
+        let name = "video";
+        try { name = decodeURIComponent(String(req.headers["x-file-name"] || "video")); } catch (e) { }
+        name = name.replace(/[^\w.\- \u0600-\u06FF]/g, "").slice(0, 60) || "video";
+        const v = await MediaVideo.create({ uid: req.user.id, name, mime, size: buf.length, data: buf });
+        res.json({ ok: true, id: String(v._id), name, size: buf.length });
+    } catch (e) { console.error("❌ media video:", e.message); res.status(500).json({ error: "تعذر رفع الفيديو" }); }
+});
+async function mediaGuildRoleMap() {
+    try {
+        const guild = client.guilds.cache.get(CONFIG.GUILD_ID) || await client.guilds.fetch(CONFIG.GUILD_ID).catch(() => null);
+        if (!guild) return null;
+        let roles = guild.roles.cache;
+        if (!roles.size) roles = await guild.roles.fetch().catch(() => roles);
+        const m = new Map();
+        roles.forEach(r => { if (r.id !== guild.id && !r.managed) m.set(r.id, r.name); });
+        return m.size ? m : null;
+    } catch (e) { return null; }
+}
+app.get("/api/media/roles", mediaAuth, async (req, res) => {
+    try {
+        if (!req.mr.isMedia) return res.status(403).json({ error: "غير مصرح" });
+        const guild = client.guilds.cache.get(CONFIG.GUILD_ID) || await client.guilds.fetch(CONFIG.GUILD_ID).catch(() => null);
+        if (!guild) return res.json({ ok: false, list: [] });
+        let roles = guild.roles.cache;
+        if (!roles.size) roles = await guild.roles.fetch().catch(() => roles);
+        const list = Array.from(roles.values()).filter(r => r.id !== guild.id && !r.managed).sort((a, b) => b.position - a.position).slice(0, 300).map(r => ({ id: r.id, name: r.name, color: r.hexColor && r.hexColor !== "#000000" ? r.hexColor : null }));
+        res.json({ ok: true, list });
+    } catch (e) { res.json({ ok: false, list: [] }); }
+});
+async function mediaParseMention(m) {
+    const none = { mode: "none", roles: [], roleNames: [] };
+    const mode = m && typeof m === "object" ? String(m.mode || "") : "";
+    if (mode === "everyone" || mode === "here") return { mode, roles: [], roleNames: [] };
+    if (mode !== "roles") return none;
+    const ids = Array.from(new Set((Array.isArray(m.roles) ? m.roles : []).map(x => String(x).trim()).filter(x => /^\d{15,25}$/.test(x)))).slice(0, MEDIA_MENTION_ROLES_MAX);
+    if (!ids.length) return none;
+    const map = await mediaGuildRoleMap();
+    const okIds = map ? ids.filter(id => map.has(id)) : ids;
+    if (!okIds.length) return none;
+    return { mode: "roles", roles: okIds, roleNames: okIds.map(id => (map && map.get(id)) || id) };
+}
+function mediaMentionLabel(m) {
+    if (!m || !m.mode || m.mode === "none") return "";
+    if (m.mode === "everyone") return "@everyone";
+    if (m.mode === "here") return "@here";
+    return "🎖️ " + ((m.roleNames && m.roleNames.length) ? m.roleNames.join("، ") : (m.roles || []).length + " رتب");
+}
+async function postApprovedBatch(snapId) {
+    try {
+        const s = await MediaSnap.findById(snapId).lean();
+        if (!s) return;
+        const images = [s.image].concat(s.extraImages || []).filter(x => typeof x === "string" && /^data:image\/(jpeg|png|webp);base64,/.test(x));
+        const m = s.mention || { mode: "none", roles: [] };
+        let text = "", parse = [], roles = [];
+        if (m.mode === "everyone") { text = "@everyone"; parse = ["everyone"]; }
+        else if (m.mode === "here") { text = "@here"; parse = ["everyone"]; }
+        else if (m.mode === "roles" && (m.roles || []).length) { roles = m.roles; text = roles.map(id => "<@&" + id + ">").join(" "); }
+        const content = [text, s.caption].filter(Boolean).join("\n").slice(0, 1900);
+        const allowed = { parse, roles };
+        const none = { parse: [], roles: [] };
+        let first = true;
+        if (images.length) {
+            await SnapBotJob.create({ type: "send_snap", data: { image: images[0], images, title: null, content, allowedMentions: allowed, mention: { mode: m.mode, roles }, snapId: String(s._id) } });
+            first = false;
+        }
+        const ids = s.videoIds || [];
+        for (const id of ids) {
+            const v = await MediaVideo.findById(id);
+            if (!v || !v.data) continue;
+            await SnapBotJob.create({ type: "send_snap", data: { video: { name: v.name, mime: v.mime, data: "data:" + v.mime + ";base64," + v.data.toString("base64") }, content: first ? content : "", cont: !first, allowedMentions: first ? allowed : none, snapId: String(s._id) } });
+            first = false;
+        }
+    } catch (e) { console.error("❌ تجهيز دفعة السناب للبوت:", e.message); }
+}
 app.post("/api/media/snaps/:id/review", mediaLeaderAuth, async (req, res) => {
     try {
         const action = req.body.action === "approve" ? "approve" : "reject";
@@ -26572,10 +26700,10 @@ app.post("/api/media/snaps/:id/review", mediaLeaderAuth, async (req, res) => {
         else { reason = String(req.body.reason || "").trim().slice(0, 200); if (!reason) return res.status(400).json({ error: "اكتب سبب الرفض" }); }
         const byName = await mediaName(req.user.id);
         const s = await MediaSnap.findOneAndUpdate({ _id: req.params.id, status: "pending" },
-            { $set: { status: action === "approve" ? "approved" : "rejected", points: pts, rejectReason: reason, reviewedBy: req.user.id, reviewedByName: byName, reviewedAt: new Date() } }, { new: true, projection: { image: 0 } });
+            { $set: { status: action === "approve" ? "approved" : "rejected", points: pts, rejectReason: reason, reviewedBy: req.user.id, reviewedByName: byName, reviewedAt: new Date() } }, { new: true, projection: { image: 0, extraImages: 0 } });
         if (!s) return res.status(409).json({ error: "هذا السناب انراجع أو انحذف" });
         if (action === "approve" && pts) await mediaAddPoints(s.uid, pts);
-        if (action === "approve") postApprovedSnap(s._id).catch(() => {});
+        if (action === "approve") postApprovedBatch(s._id).catch(() => {});
         pushUid(s.uid, { title: CONFIG.SITE_NAME, body: action === "approve" ? "✅ انقبل سنابك الأمني" + (pts ? " وأخذت " + pts + " نقطة" : "") : "❌ انرفض سنابك الأمني: " + reason, tag: "media-snap-" + s._id, ttl: 86400 }).catch(() => {});
         await mediaLog({ kind: "snap", uid: s.uid, name: s.name, delta: pts, reason: (action === "approve" ? "قبول سناب" : "رفض سناب — " + reason) + " (" + s.sectorLabel + ")", byId: req.user.id, byName });
         await logEvent({ action: action === "approve" ? "قبول سناب أمني" : "رفض سناب أمني", discordId: s.uid, actorId: req.user.id, actorTag: byName + " (الهيئة الإعلامية)", details: s.name + " — " + s.sectorLabel + (pts ? " — +" + pts : "") });
@@ -26827,7 +26955,7 @@ function mdHome() {
         '<b style="font-size:13px;">📢 المهام والتعاميم</b><div style="margin-top:6px;">' + mdNoticesHtml(m.notices) + '</div>');
 }
 function mdSnap() {
-    if (!MD.snap) MD.snap = { step: 1, sector: '', hasDesign: null, photo: null, designs: [], designId: null, ov: null, loading: false };
+    if (!MD.snap) MD.snap = { step: 1, sector: '', hasDesign: null, photo: null, photos: [], thumbs: [], videos: [], cur: 0, cap: '', mention: { mode: 'none', roles: [] }, designs: [], designId: null, ov: null, loading: false };
     var S = MD.snap, h = '<div class="card"><div class="md-steps">' + [1, 2, 3].map(function (i) { return '<div class="md-step' + (S.step >= i ? ' on' : '') + '"></div>'; }).join('') + '</div>';
     if (S.step === 1) {
         h += '<h3>📸 السناب الأمني</h3><label>أي قطاع صورته؟</label><select id="md-s-sector" onchange="MD.snap.sector=this.value" style="width:100%;">' + mdSectorOpts(S.sector) + '</select>' +
@@ -26838,20 +26966,20 @@ function mdSnap() {
             '<div class="md-row"><button class="btn" onclick="mdSnapHas(true)">✅ إي، فيها تصميم</button><button class="btn" style="background:#7c3aed;" onclick="mdSnapHas(false)">🎨 لا، أبي التصميم الافتراضي</button>' +
             '<button class="btn gray" onclick="MD.snap.step=1;mdSnap()">→ رجوع</button></div>';
     } else {
-        h += '<h3>🖼️ ضع الصورة</h3><div style="margin-bottom:8px;font-size:13px;">القطاع: <b>' + spEsc(MD.sectors[S.sector] || '') + '</b> • ' + (S.hasDesign ? 'الصورة فيها تصميم' : 'التصميم الافتراضي') + '</div>' +
-            '<input type="file" id="md-s-file" accept="image/*" onchange="mdSnapFile(this)">' +
+        h += '<h3>🖼️ ضع الصور والفيديوهات</h3><div style="margin-bottom:8px;font-size:13px;">القطاع: <b>' + spEsc(MD.sectors[S.sector] || '') + '</b> • ' + (S.hasDesign ? 'الصورة فيها تصميم' : 'التصميم الافتراضي') + '</div>' +
+            '<label class="mdp-pick"><input type="file" id="md-s-file" accept="image/*,video/*" multiple onchange="mdSnapFile(this)" style="display:none;">📎 اختر صور وفيديوهات (دفعة وحدة)<small>حتى 10 صور و 4 فيديوهات، الفيديو أقل من 10MB</small></label>' +
             '<div id="md-s-work"></div>' +
             '<div class="md-row" style="margin-top:10px;"><button class="btn gray" onclick="MD.snap.step=2;mdSnap()">→ رجوع</button></div>';
     }
     mdBody(h + '</div>');
-    if (S.step === 3 && S.photo) mdSnapWork();
+    if (S.step === 3) mdSnapWork();
 }
 function mdSnapNext1() {
     if (!MD.snap.sector) { toast('اختر القطاع من القائمة'); return; }
     MD.snap.step = 2; mdSnap();
 }
 async function mdSnapHas(has) {
-    var S = MD.snap; S.hasDesign = has; S.step = 3; S.photo = null; S.ov = null; S.designs = [];
+    var S = MD.snap; S.hasDesign = has; S.step = 3; S.photo = null; S.photos = []; S.thumbs = []; S.cur = 0; S.ov = null; S.designs = [];
     if (!has) {
         try { var d = await api('/api/media/designs?sector=' + encodeURIComponent(S.sector)); S.designs = d.list || []; } catch (e) { toast(e.message); }
         if (!S.designId || !S.designs.some(function (x) { return x.id === S.designId; })) S.designId = S.designs.length ? S.designs[0].id : null;
@@ -26864,23 +26992,70 @@ function mdLoadImg(src) {
 function mdReadFile(f) {
     return new Promise(function (ok, no) { var r = new FileReader(); r.onload = function () { ok(r.result); }; r.onerror = function () { no(new Error('تعذر قراءة الملف')); }; r.readAsDataURL(f); });
 }
+function mdThumb(img) {
+    var c = document.createElement('canvas'), sc = Math.min(1, 160 / Math.max(img.width, img.height));
+    c.width = Math.max(1, Math.round(img.width * sc)); c.height = Math.max(1, Math.round(img.height * sc));
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', 0.6);
+}
 async function mdSnapFile(inp) {
-    var f = inp.files && inp.files[0]; if (!f) return;
+    var S = MD.snap, files = Array.prototype.slice.call(inp.files || []); inp.value = '';
+    if (!files.length) return;
     try {
-        var img = await mdLoadImg(await mdReadFile(f));
-        MD.snap.photo = img; MD.snap.ov = null;
-        if (!MD.snap.hasDesign && MD.snap.designId) MD.snap.ov = await mdLoadImg('/api/media/designs/' + MD.snap.designId + '/img');
+        for (var i = 0; i < files.length; i++) {
+            var f = files[i];
+            if (/^video\//.test(f.type)) {
+                if (S.videos.length >= 4) { toast('أقصى حد 4 فيديوهات'); continue; }
+                if (f.size > 10 * 1024 * 1024) { toast('الفيديو ' + f.name + ' أكبر من 10MB'); continue; }
+                S.videos.push(f);
+            } else if (/^image\//.test(f.type)) {
+                if (S.photos.length >= 10) { toast('أقصى حد 10 صور'); continue; }
+                var img = await mdLoadImg(await mdReadFile(f));
+                S.photos.push(img); S.thumbs.push(mdThumb(img));
+            }
+        }
+        if (S.cur >= S.photos.length) S.cur = 0;
+        S.photo = S.photos[S.cur] || null;
+        if (!S.hasDesign && S.designId && !S.ov) S.ov = await mdLoadImg('/api/media/designs/' + S.designId + '/img');
         mdSnapWork();
     } catch (e) { toast(e.message); }
 }
+function mdSnapCur(i) {
+    var S = MD.snap; if (!S.photos[i]) return;
+    S.cur = i; S.photo = S.photos[i];
+    if (MD.ed && document.getElementById('md-cv')) {
+        var cv = document.getElementById('md-cv'), sc = Math.min(1, 1400 / S.photo.width);
+        cv.width = Math.round(S.photo.width * sc); cv.height = Math.round(S.photo.height * sc);
+        MD.ed.base = S.photo; mdEdDraw();
+        mdSnapStrip();
+    } else mdSnapWork();
+}
+function mdSnapRm(kind, i) {
+    var S = MD.snap;
+    if (kind === 'img') { S.photos.splice(i, 1); S.thumbs.splice(i, 1); if (S.cur >= S.photos.length) S.cur = Math.max(0, S.photos.length - 1); S.photo = S.photos[S.cur] || null; }
+    else S.videos.splice(i, 1);
+    mdSnapWork();
+}
+function mdSnapStrip() {
+    var S = MD.snap, box = document.getElementById('md-s-strip'); if (!box) return;
+    box.innerHTML = S.thumbs.map(function (th, i) {
+        return '<div class="mdp-th' + (i === S.cur ? ' on' : '') + '" onclick="mdSnapCur(' + i + ')"><img src="' + th + '"><button type="button" class="mdp-x" onclick="event.stopPropagation();mdSnapRm(\'img\',' + i + ')">✕</button></div>';
+    }).join('') + S.videos.map(function (v, i) {
+        return '<div class="mdp-th vid"><span>🎬</span><small>' + spEsc(v.name.slice(0, 16)) + '</small><button type="button" class="mdp-x" onclick="event.stopPropagation();mdSnapRm(\'vid\',' + i + ')">✕</button></div>';
+    }).join('');
+}
 function mdSnapWork() {
     var S = MD.snap, box = document.getElementById('md-s-work'); if (!box) return;
-    var h = '';
-    if (S.hasDesign) {
-        h += '<div style="margin-top:10px;"><img class="md-big" src="' + S.photo.src + '"></div>';
-    } else {
-        if (!S.designs.length) {
-            h += '<div class="card" style="margin-top:10px;color:#fbbf24;">⚠️ ما فيه تصميم موحد لهذا القطاع للحين. تقدر ترسل الصورة بدون تصميم أو تطلب من القائد يضيف تصميم.</div><div style="margin-top:10px;"><img class="md-big" src="' + S.photo.src + '"></div>';
+    var capEl = document.getElementById('md-s-cap'); if (capEl) S.cap = capEl.value;
+    var keep = MD.ed && document.getElementById('md-cv') ? { x: MD.ed.x, y: MD.ed.y, w: MD.ed.w, r: MD.ed.r, a: MD.ed.a } : null;
+    if (!S.photos.length && !S.videos.length) { MD.ed = null; box.innerHTML = '<div style="margin-top:10px;font-size:13px;color:var(--muted);">اختر صور أو فيديوهات من الزر فوق، وتقدر تختار أكثر من ملف مرة وحدة.</div>'; return; }
+    var h = '<div class="mdp-strip" id="md-s-strip"></div>';
+    var overlayOn = S.photos.length && !S.hasDesign && S.designs.length;
+    if (S.photos.length) {
+        if (S.hasDesign) {
+            h += '<div style="margin-top:6px;"><img class="md-big" src="' + S.photo.src + '"></div>';
+        } else if (!S.designs.length) {
+            h += '<div class="card" style="margin-top:10px;color:#fbbf24;">⚠️ ما فيه تصميم موحد لهذا القطاع للحين. تقدر ترسل الصور بدون تصميم أو تطلب من القائد يضيف تصميم.</div><div style="margin-top:10px;"><img class="md-big" src="' + S.photo.src + '"></div>';
         } else {
             var cur = S.designs.filter(function (d) { return d.id === S.designId; })[0] || S.designs[0];
             h += '<div class="md-grid" style="margin:10px 0;">' + S.designs.map(function (d) {
@@ -26893,13 +27068,86 @@ function mdSnapWork() {
                 '<label>التدوير <span id="md-lr">0°</span></label><input type="range" id="md-r" min="-180" max="180" value="0" oninput="mdEdChange()">' +
                 '<label>الشفافية <span id="md-la">100%</span></label><input type="range" id="md-a" min="20" max="100" value="100" oninput="mdEdChange()"></div>' +
                 '<div class="md-row"><button class="btn sm gray" onclick="mdEdPreset(0.5,0.12)">⬆️ أعلى</button><button class="btn sm gray" onclick="mdEdPreset(0.5,0.5)">⏺️ وسط</button><button class="btn sm gray" onclick="mdEdPreset(0.5,0.88)">⬇️ أسفل</button></div>' +
-                '<div style="font-size:11px;color:var(--muted);margin-top:6px;">اسحب التصميم على الصورة بإصبعك لتحريكه</div>';
+                '<div style="font-size:11px;color:var(--muted);margin-top:6px;">اسحب التصميم على الصورة بإصبعك لتحريكه' + (S.photos.length > 1 ? ' — نفس الوضع يطبّق على كل الصور' : '') + '</div>';
         }
     }
-    h += '<label style="margin-top:12px;">وصف (اختياري)</label><input type="text" id="md-s-cap" maxlength="300" style="width:100%;" placeholder="مثال: مداهمة ناجحة في ...">' +
+    h += '<label style="margin-top:14px;">✍️ رسالة مع الصور</label><textarea id="md-s-cap" rows="3" maxlength="1500" style="width:100%;font-size:16px;" placeholder="اكتب الرسالة اللي تنرسل مع الصور..."></textarea>' +
+        '<div id="mn-wrap"></div>' +
         '<div class="md-row" style="margin-top:12px;"><button class="btn" id="md-s-send" onclick="mdSnapSend()">📤 إرسال للمراجعة</button></div>';
     box.innerHTML = h;
-    if (!S.hasDesign && S.designs.length) mdEdStart(S.photo, S.ov);
+    document.getElementById('md-s-cap').value = S.cap || '';
+    mdSnapStrip(); mdMnPaint();
+    if (overlayOn) {
+        mdEdStart(S.photo, S.ov);
+        if (keep) {
+            document.getElementById('md-w').value = keep.w; document.getElementById('md-r').value = keep.r; document.getElementById('md-a').value = keep.a;
+            mdEdChange(); MD.ed.x = keep.x; MD.ed.y = keep.y; mdEdDraw();
+        }
+    } else MD.ed = null;
+}
+function mdMnPaint() {
+    var S = MD.snap, box = document.getElementById('mn-wrap'); if (!box) return;
+    var m = S.mention || { mode: 'none', roles: [] }, n = m.roles.length;
+    var sum = m.mode === 'everyone' ? 'يُرسل مع: <b>@everyone</b>' : m.mode === 'here' ? 'يُرسل مع: <b>@here</b>' : (m.mode === 'roles' && n) ? 'يُرسل مع منشن: ' + m.roles.map(function (r) { return '<b>' + spEsc(r.name) + '</b>'; }).join('، ') : 'بدون منشن';
+    box.innerHTML = '<div class="mn-box"><div class="mn-lbl">📣 منشن مع الرسالة</div>' +
+        '<div class="mn-quick"><button type="button" class="mn-q every' + (m.mode === 'everyone' ? ' on' : '') + '" onclick="mdMn(\'everyone\')">@everyone</button>' +
+        '<button type="button" class="mn-q here' + (m.mode === 'here' ? ' on' : '') + '" onclick="mdMn(\'here\')">@here</button></div>' +
+        '<button type="button" class="mn-roles' + (m.mode === 'roles' && n ? ' on' : '') + '" onclick="mdMnRoles()">🎖️ منشن رتب محددة<em>(' + n + '/10)</em></button>' +
+        '<div class="mn-sum">' + sum + '</div></div>';
+}
+function mdMn(mode) {
+    var S = MD.snap;
+    if (S.mention.mode === mode) S.mention = { mode: 'none', roles: [] };
+    else S.mention = { mode: mode, roles: [] };
+    mdMnPaint();
+}
+var MN = { all: null, ok: true };
+async function mdMnRoles() {
+    if (!MN.all) {
+        try { var r = await api('/api/media/roles', { noLock: true }); MN.all = r.list || []; MN.ok = !!r.ok; } catch (e) { MN.all = []; MN.ok = false; }
+    }
+    if (MD.snap.mention.mode !== 'roles') MD.snap.mention = { mode: 'roles', roles: MD.snap.mention.mode === 'roles' ? MD.snap.mention.roles : [] };
+    mdModal('<h3>🎖️ اختر الرتب للمنشن</h3><div class="mn-count" id="mn-count"></div>' +
+        (MN.ok ? '<input id="mn-q" placeholder="🔍 ابحث عن رتبة" oninput="mdMnDraw()" style="width:100%;font-size:16px;">' :
+            '<div style="font-size:12px;color:#fbbf24;margin:6px 0;">تعذر جلب رتب الديسكورد، تقدر تضيف الرتبة بآيدي الرتبة يدوياً.</div><div class="md-row"><input id="mn-id" inputmode="numeric" placeholder="آيدي الرتبة" style="flex:1;font-size:16px;"><button class="btn sm" onclick="mdMnAddId()">➕ إضافة</button></div>') +
+        '<div class="mn-list" id="mn-list"></div><div class="md-row"><button class="btn" onclick="mdMnDone()">✅ تم</button><button class="btn gray" onclick="mdMnClear()">مسح الكل</button></div>');
+    mdMnDraw();
+}
+function mdMnDraw() {
+    var S = MD.snap, list = document.getElementById('mn-list'); if (!list) return;
+    var q = ((document.getElementById('mn-q') || {}).value || '').trim().toLowerCase();
+    var sel = {}; S.mention.roles.forEach(function (r) { sel[r.id] = 1; });
+    var pool = MN.all.slice();
+    S.mention.roles.forEach(function (r) { if (!pool.some(function (x) { return x.id === r.id; })) pool.unshift(r); });
+    list.innerHTML = pool.filter(function (r) { return !q || r.name.toLowerCase().indexOf(q) > -1; }).slice(0, 120).map(function (r) {
+        return '<button type="button" class="mn-chip' + (sel[r.id] ? ' on' : '') + '" data-id="' + r.id + '" onclick="mdMnToggle(this.dataset.id)"><i style="background:' + (r.color || '#94a3b8') + ';"></i>' + spEsc(r.name) + '</button>';
+    }).join('') || '<div style="font-size:12px;color:var(--muted);">لا نتائج</div>';
+    var c = document.getElementById('mn-count'); if (c) c.innerHTML = 'المحدد: <b>' + S.mention.roles.length + '</b> / 10';
+}
+function mdMnToggle(id) {
+    var S = MD.snap, rs = S.mention.roles, i = -1;
+    rs.forEach(function (r, k) { if (r.id === id) i = k; });
+    if (i > -1) rs.splice(i, 1);
+    else {
+        if (rs.length >= 10) { toast('أقصى حد 10 رتب'); return; }
+        var f = MN.all.filter(function (r) { return r.id === id; })[0];
+        if (f) rs.push(f);
+    }
+    mdMnDraw();
+}
+function mdMnAddId() {
+    var inp = document.getElementById('mn-id'), id = ((inp || {}).value || '').trim();
+    if (!/^\d{15,25}$/.test(id)) { toast('آيدي الرتبة غير صحيح'); return; }
+    var rs = MD.snap.mention.roles;
+    if (rs.some(function (r) { return r.id === id; })) return;
+    if (rs.length >= 10) { toast('أقصى حد 10 رتب'); return; }
+    rs.push({ id: id, name: 'رتبة ' + id.slice(-4), color: null }); inp.value = ''; mdMnDraw();
+}
+function mdMnClear() { MD.snap.mention.roles = []; mdMnDraw(); }
+function mdMnDone() {
+    var S = MD.snap;
+    if (!S.mention.roles.length) S.mention = { mode: 'none', roles: [] };
+    mdModalClose(); mdMnPaint();
 }
 async function mdSnapPick(id) {
     var S = MD.snap; S.designId = id;
@@ -26932,18 +27180,39 @@ function mdEdDraw(target) {
 }
 async function mdSnapSend() {
     var S = MD.snap, btn = document.getElementById('md-s-send');
-    if (!S.photo) { toast('ضع الصورة أول'); return; }
+    if (!S.photos.length && !S.videos.length) { toast('ضع صورة أو فيديو أول'); return; }
     var ag = document.getElementById('md-s-agree'); if (ag && !ag.checked) { toast('لازم توافق على شروط التصميم'); return; }
-    var data;
-    if (S.hasDesign || !S.designs.length) {
-        var sc = Math.min(1, 1400 / S.photo.width), c = document.createElement('canvas'); c.width = Math.round(S.photo.width * sc); c.height = Math.round(S.photo.height * sc);
-        c.getContext('2d').drawImage(S.photo, 0, 0, c.width, c.height); data = c.toDataURL('image/jpeg', 0.86);
-    } else data = document.getElementById('md-cv').toDataURL('image/jpeg', 0.88);
+    var capEl = document.getElementById('md-s-cap'); if (capEl) S.cap = capEl.value;
     if (btn) btn.disabled = true;
+    var useOv = S.photos.length && !S.hasDesign && S.designs.length && MD.ed;
     try {
-        var r = await api('/api/media/snaps', { method: 'POST', body: JSON.stringify({ sector: S.sector, hasDesign: !!S.hasDesign, designId: (!S.hasDesign && S.designs.length) ? S.designId : null, caption: (document.getElementById('md-s-cap') || {}).value || '', image: data }) });
+        var images = [], q = 0.84, maxSide = S.photos.length > 4 ? 1200 : 1400;
+        for (var attempt = 0; attempt < 3; attempt++) {
+            images = []; var total = 0, keepBase = useOv ? MD.ed.base : null;
+            for (var i = 0; i < S.photos.length; i++) {
+                var p = S.photos[i], sc = Math.min(1, maxSide / p.width), c = document.createElement('canvas');
+                c.width = Math.round(p.width * sc); c.height = Math.round(p.height * sc);
+                if (useOv) { MD.ed.base = p; mdEdDraw(c); } else c.getContext('2d').drawImage(p, 0, 0, c.width, c.height);
+                var d = c.toDataURL('image/jpeg', q); total += d.length; images.push(d);
+            }
+            if (useOv) MD.ed.base = keepBase;
+            if (total <= 7000000) break;
+            q -= 0.12; maxSide = Math.round(maxSide * 0.85);
+        }
+        var videoIds = [];
+        for (var v = 0; v < S.videos.length; v++) {
+            if (btn) btn.textContent = '⏫ رفع فيديو ' + (v + 1) + ' من ' + S.videos.length + '...';
+            var f = S.videos[v];
+            var up = await fetch('/api/media/video', { method: 'POST', headers: { 'Content-Type': f.type || 'video/mp4', 'X-File-Name': encodeURIComponent(f.name) }, body: f });
+            var uj = await up.json().catch(function () { return {}; });
+            if (!up.ok) throw new Error(uj.error || 'تعذر رفع الفيديو');
+            videoIds.push(uj.id);
+        }
+        if (btn) btn.textContent = '📤 جاري الإرسال...';
+        var m = S.mention || { mode: 'none', roles: [] };
+        var r = await api('/api/media/snaps', { method: 'POST', body: JSON.stringify({ sector: S.sector, hasDesign: !!S.hasDesign, designId: (!S.hasDesign && S.designs.length) ? S.designId : null, caption: S.cap || '', images: images, videoIds: videoIds, mention: { mode: m.mode, roles: m.roles.map(function (x) { return x.id; }) } }) });
         toast(r && r.auto ? '✅ اننشر سنابك' : '✅ انرسل سنابك للمراجعة'); MD.snap = null; MD.ed = null; mdGo('mine');
-    } catch (e) { toast(e.message); if (btn) btn.disabled = false; }
+    } catch (e) { toast(e.message); if (btn) { btn.disabled = false; btn.textContent = '📤 إرسال للمراجعة'; } }
 }
 async function mdMine() {
     try {
@@ -26951,10 +27220,11 @@ async function mdMine() {
         if (!d.list.length) return mdBody('<div class="card" style="color:var(--muted);">ما أرسلت أي سناب للحين</div>');
         mdBody(d.list.map(function (s) {
             var st = { pending: 'بانتظار المراجعة', approved: 'مقبول', rejected: 'مرفوض' }[s.status];
-            return '<div class="card"><div class="md-row" style="align-items:flex-start;"><img src="/api/media/snaps/' + s.id + '/img" style="width:90px;height:90px;object-fit:cover;border-radius:8px;background:#020617;" loading="lazy">' +
+            return '<div class="card"><div class="md-row" style="align-items:flex-start;">' + ((s.imgs == null || s.imgs > 0) ? '<img src="/api/media/snaps/' + s.id + '/img" style="width:90px;height:90px;object-fit:cover;border-radius:8px;background:#020617;" loading="lazy">' : '<div style="width:90px;height:90px;border-radius:8px;background:#020617;display:flex;align-items:center;justify-content:center;font-size:32px;">🎬</div>') +
                 '<div style="flex:1;min-width:140px;"><b>' + spEsc(s.sector) + '</b> <span class="md-pill ' + s.status + '">' + st + '</span>' +
                 (s.status === 'approved' && s.points ? ' <span style="color:#4ade80;font-size:12px;">+' + s.points + ' نقطة</span>' : '') +
-                (s.caption ? '<div style="font-size:12px;margin-top:4px;">' + spEsc(s.caption) + '</div>' : '') +
+                ((s.imgs > 1 || s.vids) ? '<div style="font-size:11px;color:var(--muted);margin-top:4px;">' + (s.imgs ? '📷 ' + s.imgs : '') + (s.vids ? ' 🎬 ' + s.vids : '') + '</div>' : '') + (s.mention ? '<div style="font-size:11px;margin-top:3px;direction:ltr;unicode-bidi:plaintext;">📣 ' + spEsc(s.mention) + '</div>' : '') +
+                (s.caption ? '<div style="font-size:12px;margin-top:4px;white-space:pre-wrap;">' + spEsc(s.caption) + '</div>' : '') +
                 (s.status === 'rejected' && s.rejectReason ? '<div style="font-size:12px;color:#fca5a5;margin-top:4px;">السبب: ' + spEsc(s.rejectReason) + '</div>' : '') +
                 '<div style="font-size:11px;color:var(--muted);margin-top:4px;">' + mdDate(s.at) + '</div></div></div></div>';
         }).join(''));
@@ -27062,6 +27332,17 @@ async function mdRankSet(uid, rankId) {
     try { await api('/api/media/members/rank', { method: 'POST', body: JSON.stringify({ uid: uid, rankId: rankId }) }); mdModalClose(); toast('✅ تم'); mdMembers(); } catch (e) { toast(e.message); }
 }
 var MD_REASONS = ['جودة الصورة ضعيفة', 'التصميم ناقص أو ما يطابق الشروط', 'القطاع غير صحيح', 'السناب مكرر', 'محتوى غير مناسب'];
+function mdSnapMedia(s) {
+    var h = '', imgs = s.imgs == null ? 1 : s.imgs, i;
+    if (imgs > 0) h += '<img class="md-big" style="margin-top:8px;" src="/api/media/snaps/' + s.id + '/img" loading="lazy">';
+    if (imgs > 1) {
+        h += '<div class="mdp-strip">';
+        for (i = 1; i < imgs; i++) h += '<a class="mdp-th" href="/api/media/snaps/' + s.id + '/img?i=' + i + '" target="_blank"><img src="/api/media/snaps/' + s.id + '/img?i=' + i + '" loading="lazy"></a>';
+        h += '</div>';
+    }
+    for (i = 0; i < (s.vids || 0); i++) h += '<video controls preload="metadata" playsinline style="width:100%;margin-top:8px;border-radius:10px;background:#000;" src="/api/media/snaps/' + s.id + '/video/' + i + '"></video>';
+    return h;
+}
 async function mdReview() {
     try {
         var d = await api('/api/media/snaps/pending');
@@ -27069,8 +27350,9 @@ async function mdReview() {
         if (!d.pending.length) h += '<div class="card" style="margin-top:6px;color:var(--muted);">ما فيه سنابات معلّقة</div>';
         h += d.pending.map(function (s) {
             return '<div class="card" style="margin-top:8px;"><div class="row"><b>' + spEsc(s.name) + '</b><span style="font-size:12px;color:var(--muted);">' + spEsc(s.sector) + ' • ' + (s.hasDesign ? 'فيها تصميم' : 'تصميم افتراضي') + '</span></div>' +
-                '<img class="md-big" style="margin-top:8px;" src="/api/media/snaps/' + s.id + '/img" loading="lazy">' +
-                (s.caption ? '<div style="font-size:13px;margin-top:6px;">' + spEsc(s.caption) + '</div>' : '') +
+                mdSnapMedia(s) +
+                (s.mention ? '<div style="margin-top:6px;"><span class="md-pill approved" style="direction:ltr;unicode-bidi:plaintext;">📣 ' + spEsc(s.mention) + '</span></div>' : '') +
+                (s.caption ? '<div style="font-size:13px;margin-top:6px;white-space:pre-wrap;">' + spEsc(s.caption) + '</div>' : '') +
                 '<div class="md-row" style="margin-top:8px;"><select id="md-pt-' + s.id + '">' + [1, 2, 3, 4, 5, 0].map(function (n) { return '<option value="' + n + '"' + (n === d.defaultPoints ? ' selected' : '') + '>' + n + ' نقطة</option>'; }).join('') + '</select>' +
                 '<button class="btn sm" onclick="mdDecide(\'' + s.id + '\',\'approve\')">✅ قبول</button><button class="btn sm danger" onclick="mdDecide(\'' + s.id + '\',\'reject\')">❌ رفض</button></div></div>';
         }).join('');
@@ -28558,6 +28840,31 @@ function tgoCss() {
         '.fx-cancel{flex:1;border-radius:14px;padding:13px;font-size:15px;font-weight:700;color:#dbe7ff;font-family:inherit;cursor:pointer;background:rgba(255,255,255,.06);border:1px solid rgba(148,163,184,.25)}',
         '@keyframes fxFade{from{opacity:0}to{opacity:1}}',
         '@keyframes fxUp{from{opacity:0;transform:translateY(40px)}to{opacity:1;transform:none}}',
+        '.mdp-pick{display:block;margin-top:6px;padding:16px 12px;border-radius:16px;border:1.5px dashed rgba(236,72,153,.6);background:linear-gradient(135deg,rgba(236,72,153,.1),rgba(99,102,241,.1));text-align:center;font-weight:800;cursor:pointer}',
+        '.mdp-pick small{display:block;margin-top:4px;font-size:11px;font-weight:400;color:#9fb3d9}',
+        '.mdp-strip{display:flex;gap:8px;overflow-x:auto;padding:8px 2px;margin:6px 0}',
+        '.mdp-th{position:relative;flex:0 0 auto;width:78px;height:78px;border-radius:12px;overflow:hidden;border:2px solid transparent;background:#020617;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#cbd5e1}',
+        '.mdp-th.on{border-color:#ec4899}',
+        '.mdp-th img{width:100%;height:100%;object-fit:cover}',
+        '.mdp-th.vid span{font-size:26px}',
+        '.mdp-th.vid small{font-size:10px;padding:0 4px;text-align:center}',
+        '.mdp-x{position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;border:0;background:rgba(0,0,0,.72);color:#fff;font-size:11px;cursor:pointer;padding:0}',
+        '.mn-box{margin-top:14px;padding:12px;border-radius:16px;background:linear-gradient(160deg,rgba(236,72,153,.08),rgba(99,102,241,.1));border:1px solid rgba(148,163,184,.22)}',
+        '.mn-lbl{font-size:13px;font-weight:800;margin-bottom:8px}',
+        '.mn-quick{display:flex;gap:8px;direction:ltr}',
+        '.mn-q{flex:1;padding:11px 8px;border-radius:999px;border:1px solid rgba(148,163,184,.3);background:rgba(255,255,255,.05);color:#e5e7eb;font-weight:800;font-size:15px;cursor:pointer;font-family:inherit;transition:.15s}',
+        '.mn-q.every.on{background:linear-gradient(135deg,#dc2626,#f97316);border-color:transparent;color:#fff;box-shadow:0 6px 18px -4px #ef4444}',
+        '.mn-q.here.on{background:linear-gradient(135deg,#2563eb,#06b6d4);border-color:transparent;color:#fff;box-shadow:0 6px 18px -4px #3b82f6}',
+        '.mn-roles{width:100%;margin-top:10px;padding:12px;border-radius:14px;border:1.5px dashed rgba(167,139,250,.7);background:linear-gradient(135deg,rgba(124,58,237,.18),rgba(212,175,55,.12));color:#ede9fe;font-weight:800;font-size:14px;cursor:pointer;font-family:inherit}',
+        '.mn-roles.on{border-style:solid;border-color:transparent;background:linear-gradient(135deg,#7c3aed,#c026d3);color:#fff}',
+        '.mn-roles em{font-style:normal;opacity:.85;margin-inline-start:6px}',
+        '.mn-sum{margin-top:10px;font-size:12px;color:#cbd5e1;min-height:18px}',
+        '.mn-sum b{color:#fde68a}',
+        '.mn-count{font-size:13px;margin:6px 0}',
+        '.mn-list{display:flex;flex-wrap:wrap;gap:8px;max-height:46vh;overflow:auto;margin:10px 0}',
+        '.mn-chip{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;border:1px solid rgba(148,163,184,.3);background:rgba(255,255,255,.05);color:#e5e7eb;font-size:13px;cursor:pointer;font-family:inherit}',
+        '.mn-chip i{width:10px;height:10px;border-radius:50%;display:inline-block}',
+        '.mn-chip.on{background:linear-gradient(135deg,#7c3aed,#c026d3);border-color:transparent;color:#fff;font-weight:700}',
         '.gsp-seg{display:flex;gap:6px;margin:8px 0}',
         '.gsp-seg button{flex:1;padding:10px;border-radius:12px;border:1px solid var(--border,#334155);background:rgba(255,255,255,.05);color:#e5e7eb;font-weight:700;cursor:pointer;font-family:inherit}',
         '.gsp-seg button.on{background:linear-gradient(135deg,#0369a1,#1d4ed8);border-color:transparent;color:#fff}',
