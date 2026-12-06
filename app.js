@@ -7289,6 +7289,98 @@ app.get("/api/bank/personnel-ranks", ensureBankKey, async (req, res) => {
         res.json({ success: false, msg: e.message });
     }
 });
+const SHOP_SCOPE_N = { all: 1000, last: 1, last3: 3 };
+const SHOP_ABS_OK = ["none", "pending", "rejected"];
+app.post("/api/bank/shop-apply", ensureBankKey, async (req, res) => {
+    try {
+        const b = req.body || {};
+        const uid = String(b.uid || "");
+        const ops = Array.isArray(b.ops) ? b.ops.slice(0, 8) : [];
+        const product = String(b.product || "منتج").slice(0, 80);
+        if (!CARD_UID_RE.test(uid) || !ops.length) return res.json({ success: false, msg: "بيانات الشراء ناقصة" });
+        const p = await Personnel.findOne({ discord: uid });
+        if (!p || !p.registeredName) return res.json({ success: false, msg: "حسابك غير مسجّل في فلاش" });
+        if (p.isBlocked || p.isDismissed) return res.json({ success: false, msg: "ملفك في فلاش موقوف، تواصل مع الإدارة" });
+
+        const byNewest = (x, y) => new Date(y.createdAt || 0) - new Date(x.createdAt || 0);
+        const take = (list, sc) => list.slice(0, SHOP_SCOPE_N[sc] || 0);
+        const notesDesc = p.notes.slice().sort(byNewest);
+        const warnsDesc = p.warnings.filter(w => w.kind === "warning").sort(byNewest);
+        const refundDesc = warnsDesc.filter(w => (w.pointsDeducted || 0) > 0);
+        const delNotes = new Set(), delWarns = new Set(), refundWarns = new Set();
+        let absTargets = [], absRows = null, addPoints = 0, addLeave = 0;
+        const done = [];
+
+        for (const o of ops) {
+            const sc = String((o && o.scope) || "");
+            const kind = String((o && o.op) || "");
+            if (kind === "points") {
+                const n = Math.floor(Number(o.n));
+                if (!(n >= 1 && n <= 1000)) return res.json({ success: false, msg: "عدد النقاط غير صحيح" });
+                addPoints += n; done.push("زيادة " + n + " نقطة");
+            } else if (kind === "leave_days") {
+                const n = Math.floor(Number(o.n));
+                if (!(n >= 1 && n <= 30)) return res.json({ success: false, msg: "عدد أيام الإجازة غير صحيح" });
+                addLeave += n; done.push("إضافة " + n + " يوم إجازة");
+            } else if (kind === "clear_notes") {
+                if (!SHOP_SCOPE_N[sc]) return res.json({ success: false, msg: "نطاق غير معروف" });
+                const t = take(notesDesc, sc);
+                if (!t.length) return res.json({ success: false, msg: "ما عندك ملاحظات تنحذف، ما تم خصم شي" });
+                t.forEach(x => delNotes.add(String(x._id))); done.push("حذف " + t.length + " ملاحظة");
+            } else if (kind === "clear_warnings") {
+                if (!SHOP_SCOPE_N[sc]) return res.json({ success: false, msg: "نطاق غير معروف" });
+                const t = take(warnsDesc, sc);
+                if (!t.length) return res.json({ success: false, msg: "ما عندك تحذيرات تنحذف، ما تم خصم شي" });
+                t.forEach(x => delWarns.add(String(x._id))); done.push("حذف " + t.length + " تحذير");
+            } else if (kind === "refund_warning_points") {
+                if (!SHOP_SCOPE_N[sc]) return res.json({ success: false, msg: "نطاق غير معروف" });
+                const t = take(refundDesc, sc);
+                if (!t.length) return res.json({ success: false, msg: "ما عندك نقاط مخصومة بسبب تحذيرات عشان تنسترجع، ما تم خصم شي" });
+                const sum = t.reduce((a, w) => a + (w.pointsDeducted || 0), 0);
+                t.forEach(x => refundWarns.add(String(x._id))); addPoints += sum; done.push("استرجاع " + sum + " نقطة");
+            } else if (kind === "clear_absences") {
+                if (!SHOP_SCOPE_N[sc]) return res.json({ success: false, msg: "نطاق غير معروف" });
+                if (!absRows) absRows = await RecRow.find({ uid, kind: "absent", excuseStatus: { $in: SHOP_ABS_OK } }).sort({ dayKey: -1 }).limit(60).lean();
+                const t = take(absRows, sc);
+                if (!t.length) return res.json({ success: false, msg: "ما عندك غياب ينزال، ما تم خصم شي" });
+                absTargets = absTargets.concat(t); done.push("إزالة " + t.length + " غياب");
+            } else {
+                return res.json({ success: false, msg: "تأثير غير معروف: " + kind });
+            }
+        }
+
+        const now = new Date();
+        let absRefund = 0, absDone = 0;
+        for (const r of absTargets) {
+            const old = await RecRow.findOneAndUpdate(
+                { _id: r._id, kind: "absent", excuseStatus: { $in: SHOP_ABS_OK } },
+                { $set: { excuseStatus: "removed", deducted: 0, removedAt: now, removedBy: "bank-shop", removedByName: "متجر البنك" } },
+                { new: false }
+            );
+            if (!old) continue;
+            const ded = old.deducted || 0;
+            if (ded) await RecRow.updateOne({ _id: old._id }, { $set: { refunded: ded } });
+            if (old.excuseStatus === "pending" && old.excuseId) {
+                await AbsenceExcuse.updateOne({ _id: old.excuseId, status: "pending" }, { $set: { status: "rejected", rejectReason: "أُزيل الغياب عبر متجر البنك", decidedBy: "bank-shop", decidedByName: "متجر البنك", decidedAt: now } });
+            }
+            p.removedAbsences.push({ dayKey: old.dayKey, absenceAt: old.openedAt || null, removedAt: now, removedByName: "متجر البنك", refunded: ded });
+            absRefund += ded; absDone++;
+        }
+        if (absTargets.length && !absDone) return res.json({ success: false, msg: "الغياب تغيّرت حالته قبل التنفيذ، جرّب مرة ثانية. ما تم خصم شي" });
+
+        delNotes.forEach(id => p.notes.pull(id));
+        delWarns.forEach(id => p.warnings.pull(id));
+        p.warnings.forEach(w => { if (refundWarns.has(String(w._id))) w.pointsDeducted = 0; });
+        p.points = (p.points || 0) + addPoints + absRefund;
+        if (addLeave) p.leaveBalance = (p.leaveBalance ?? CONFIG.DEFAULT_LEAVE_BALANCE) + addLeave;
+        await p.save();
+
+        const summary = done.join(" + ") + (absRefund ? " (رجعت " + absRefund + " نقطة من الغياب)" : "");
+        await logEvent({ action: "شراء من متجر البنك", discordId: uid, discordTag: p.discordTag, actorId: uid, actorTag: p.discordTag, details: product + " — " + summary });
+        pushNoticeTo(uid, "🛒 اشتريت «" + product + "» من متجر البنك — " + summary, "bank-shop", "🏦 بنك فلاش").catch(() => {});
+        res.json({ success: true, msg: "تم التنفيذ: " + summary, applied: done });
+    } catch (e) { res.json({ success: false, msg: "خطأ في فلاش: " + e.message }); }
+});
 // البنك يرسل إشعاراته (راتب، تحويل، قرض...) عبر فلاش كـ Push على أجهزة العضو
 app.post("/api/bank/notify", ensureBankKey, async (req, res) => {
     try {
