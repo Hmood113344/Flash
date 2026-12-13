@@ -2188,16 +2188,23 @@ function nfJobModel() {
     return mongoose.model("BotJob", sc);
 }
 const nfHmac = (x) => crypto.createHmac("sha256", CONFIG.SESSION_SECRET).update(String(x)).digest("hex");
+// حساب كبير المسؤولين المؤقت يتولد جديد كل دخول، فنسمح لنفس الديسكورد ينتقل من حساب مؤقت قديم للجديد
+async function nfTaken(uid, q) {
+    const me = await Account.findOne({ uid }, { tempSenior: 1 }).lean();
+    const other = Object.assign({ uid: { $ne: uid } }, q);
+    if (me && me.tempSenior) other.tempSenior = { $ne: true };
+    return Account.exists(other);
+}
 const nfRef = (uid) => nfHmac("ref:" + uid).slice(0, 6).toUpperCase();
 const nfLog = (uid, type) => NfEvent.create({ uid, ref: nfRef(uid), type }).catch(() => {});
 
-// مين لازم يربط؟ الكل، إلا المالك وحسابات كبير المسؤولين المؤقتة (تتولد جديدة كل دخول) ودخول المالك التجريبي
+// مين لازم يربط؟ الكل بدون استثناء (دخول المالك التجريبي على حساب غيره ما ينحسب، عشان ما ينربط ديسكورد المالك بحساب عضو)
 const nfCache = new Map();
 async function nfMustLink(req) {
     if (!req.user || (req.session && req.session.devReturnUid)) return false;
     if (nfCache.has(req.user.id)) return false;
-    const a = await Account.findOne({ uid: req.user.id }, { linkedDiscordId: 1, isOwner: 1, tempSenior: 1 }).lean();
-    if (!a || a.linkedDiscordId || a.isOwner || a.tempSenior) { nfCache.set(req.user.id, true); return false; }
+    const a = await Account.findOne({ uid: req.user.id }, { linkedDiscordId: 1 }).lean();
+    if (!a || a.linkedDiscordId) { nfCache.set(req.user.id, true); return false; }
     return true;
 }
 app.use(["/api", "/bank"], async (req, res, next) => {
@@ -2227,7 +2234,7 @@ app.post("/api/link/send", ensureAuth, async (req, res) => {
     if (await NfBlock.exists({ ref: nfRef(uid), until: { $gt: new Date() } })) return fail("الربط موقوف على حسابك مؤقتاً من الأمن السيبراني", 403);
     if (!authRateLimit("nf1:" + uid, 1, 60 * 1000)) return fail("انتظر دقيقة قبل ما تطلب رمز جديد", 429);
     if (!authRateLimit("nfh:" + uid, 5, 60 * 60 * 1000) || !authRateLimit("nft:" + name, 3, 60 * 60 * 1000)) { nfLog(uid, "rate"); return fail("طلبات كثيرة، جرب بعد ساعة", 429); }
-    if (await Account.exists({ linkedDiscordName: name })) { nfLog(uid, "duplicate"); return fail("هذا الديسكورد مربوط بحساب ثاني"); }
+    if (await nfTaken(uid, { linkedDiscordName: name })) { nfLog(uid, "duplicate"); return fail("هذا الديسكورد مربوط بحساب ثاني"); }
 
     const code = String(crypto.randomInt(100000, 1000000));
     const Job = nfJobModel();
@@ -2249,7 +2256,7 @@ app.post("/api/link/send", ensureAuth, async (req, res) => {
     }
     const discordId = String((j.result || {}).id || "");
     if (!discordId) return fail("ما قدرنا نرسل الرمز، جرب بعد شوي", 502);
-    if (await Account.exists({ linkedDiscordId: discordId })) { nfLog(uid, "duplicate"); return fail("هذا الديسكورد مربوط بحساب ثاني"); }
+    if (await nfTaken(uid, { linkedDiscordId: discordId })) { nfLog(uid, "duplicate"); return fail("هذا الديسكورد مربوط بحساب ثاني"); }
     await NfCode.updateOne({ uid }, { $set: { codeHash: nfHmac(uid + ":" + code), discordId, discordName: name, tries: 0, expires: new Date(Date.now() + NF_CODE_MS) } }, { upsert: true });
     nfLog(uid, "sent");
     res.json({ ok: true, name });
@@ -2267,8 +2274,9 @@ app.post("/api/link/verify", ensureAuth, async (req, res) => {
         nfLog(uid, c.tries >= 5 ? "locked" : "bad_code");
         return res.status(400).json({ error: c.tries >= 5 ? "تجاوزت المحاولات، اطلب رمز جديد" : "الرمز غلط، باقي لك " + (5 - c.tries) + " محاولات", restart: c.tries >= 5 });
     }
-    if (await Account.exists({ linkedDiscordId: c.discordId })) return res.status(409).json({ error: "هذا الديسكورد مربوط بحساب ثاني", restart: true });
+    if (await nfTaken(uid, { linkedDiscordId: c.discordId })) return res.status(409).json({ error: "هذا الديسكورد مربوط بحساب ثاني", restart: true });
     try {
+        await Account.updateMany({ uid: { $ne: uid }, tempSenior: true, linkedDiscordId: c.discordId }, { $unset: { linkedDiscordId: 1, linkedDiscordName: 1, linkedAt: 1 } });
         await Account.updateOne({ uid }, { $set: { linkedDiscordId: c.discordId, linkedDiscordName: c.discordName, linkedAt: new Date() } });
     } catch (e) {
         if (e && e.code === 11000) return res.status(409).json({ error: "هذا الديسكورد مربوط بحساب ثاني", restart: true });
@@ -12939,7 +12947,7 @@ app.get("/api/cyber/link", ensureAuth, async (req, res) => {
     if (!r.isLeader && !r.isMember) return res.status(403).json({ error: "للأمن السيبراني فقط" });
     const [linked, total, events, blocks] = await Promise.all([
         Account.countDocuments({ status: "approved", linkedDiscordId: { $type: "string" } }),
-        Account.countDocuments({ status: "approved", isOwner: { $ne: true }, tempSenior: { $ne: true } }),
+        Account.countDocuments({ status: "approved" }),
         NfEvent.find({}, { _id: 0, ref: 1, type: 1, at: 1 }).sort({ at: -1 }).limit(60).lean(),
         NfBlock.find({ until: { $gt: new Date() } }, { _id: 0, ref: 1, until: 1 }).lean(),
     ]);
