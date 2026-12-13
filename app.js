@@ -2210,7 +2210,7 @@ async function nfMustLink(req) {
 app.use(["/api", "/bank"], async (req, res, next) => {
     try {
         const p = req.originalUrl.split("?")[0];
-        if (p === "/api/me" || p === "/api/events" || p.indexOf("/api/link/") === 0) return next();
+        if (p === "/api/me" || p === "/api/events" || p.indexOf("/api/link/") === 0 || p.indexOf("/api/push/") === 0 || p.indexOf("/api/pwa/") === 0) return next();
         if (!(await nfMustLink(req))) return next();
         if (p.indexOf("/bank") === 0) return res.redirect("/");
         res.status(423).json({ error: "🔐 لازم تربط حسابك بالديسكورد أول", linkRequired: true });
