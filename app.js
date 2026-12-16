@@ -4369,6 +4369,12 @@ app.post("/api/admin/violations/:id/reject", ensureSeniorAdmin, async (req, res)
     res.json({ ok: true });
 });
 
+app.get("/api/linked-ds", ensureAuth, async (req, res) => {
+    try {
+        const l = await Account.find({ linkedDiscordId: { $type: "string" } }, { uid: 1 }).lean();
+        res.json({ ids: l.map(x => x.uid) });
+    } catch (e) { res.status(500).json({ error: "تعذر التحميل" }); }
+});
 app.get("/api/senior/personnel", ensureTab("sfile"), async (req, res) => {
     await ensureCardNumbers();
     const q = (req.query.q || "").trim();
@@ -21429,6 +21435,26 @@ async function enterSummon() {
     }
 }
 
+let dsIds = null, dsAt = 0;
+async function dsBadges() {
+    const btns = document.querySelectorAll('button[onclick^="openCardModal("]');
+    if (!btns.length) return;
+    if (Date.now() - dsAt > 30000) {
+        dsAt = Date.now();
+        try { dsIds = new Set((await (await fetch('/api/linked-ds')).json()).ids); } catch (e) {}
+    }
+    if (!dsIds) return;
+    btns.forEach(function (bt) {
+        const card = bt.closest('.card'), name = card && card.querySelector('b');
+        if (!name || card.querySelector('.ds-ok') || !dsIds.has(bt.getAttribute('onclick').split("'")[1])) return;
+        const s = document.createElement('span');
+        s.className = 'ds-ok';
+        s.textContent = '✅ مسجل في الديسكورد';
+        s.style.cssText = 'display:inline-block;margin:0 6px;padding:2px 9px;border-radius:99px;background:#5865F2;color:#fff;font-size:11px;font-weight:700;';
+        name.after(s);
+    });
+}
+new MutationObserver(function () { clearTimeout(window.dsT); window.dsT = setTimeout(dsBadges, 150); }).observe(document.documentElement, { childList: true, subtree: true });
 async function loadPersonnel() {
     const box = document.getElementById('admin-content');
     box.innerHTML = \`<div class="card row"><h3 style="margin:0;">الحسابات</h3><div class="row" style="gap:6px;"><button class="btn sm" style="background:#065f46;color:#fff;" onclick="openLeaveRenewForm()">🌴 تجديد الإجازات</button><button class="btn sm" style="background:#78350f;color:#fff;" onclick="openWarnAllForm()">📢 إشعار للجميع</button></div></div><div class="card"><input id="p-search" placeholder="بحث بالاسم / اليونت / رقم البطاقة" onkeyup="if(event.key==='Enter') searchPersonnel()"><button class="btn sm" onclick="searchPersonnel()">بحث</button></div><div id="p-list"></div>\`;
