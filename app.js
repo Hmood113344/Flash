@@ -131,6 +131,10 @@ const CONFIG = {
         cyber: "الأمن السيبراني",
         mp: "الشرطة العسكرية",
         media: "الهيئة الإعلامية والسناب الأمني",
+        // خيارات تنحط من ملفات العسكريين / تعديل الحساب فقط (مو قطاعات ميدانية): ما يلزمهم دوام وبطاقتهم الخاصة
+        leadership: "القيادة العليا",
+        admin: "الإدارة",
+        generalSecurity: "إدارة الأمن العام",
     },
 
     MILITARY_POLICE_ROLE_ID: process.env.MILITARY_POLICE_ROLE_ID || "1545415273438249010",
@@ -3006,7 +3010,8 @@ function cardKeyFor(uid, settings, sectorKey) {
     if (isSeniorAdmin(uid)) return "senior";
     if (isHighCommand(uid, settings)) return "leadership";
     if (((settings && settings.adminList) || []).includes(uid) || adminRoleOf(uid, settings)) return "admin";
-    if (sectorKey && CONFIG.SECTORS[sectorKey]) return sectorKey;
+    if (sectorKey === "leadership" || sectorKey === "admin") return sectorKey;
+    if (sectorKey && CONFIG.SECTORS[sectorKey] && CARD_KEYS.includes(sectorKey)) return sectorKey;
     return "default";
 }
 function cardBgFile(key) {
@@ -11960,9 +11965,10 @@ async function getReceptionState() {
     return { open: rd ? { openedAt: rd.openedAt, openedByName: rd.openedByName } : null };
 }
 
+const PSEUDO_SECTORS = ["leadership", "admin", "generalSecurity"];
 // ما ينحسب عليهم غياب ولا يلزمهم دوام: الأمن السيبراني + الهيئة الإعلامية + الإدارة (كل المستويات) + القيادة + إدارة الأمن العام (قائد/نائب/أعضاء) (لو حضروا ياخذون نقطة الحضور عادي)
 function isAttExempt(uid, sectorKey, st) {
-    return sectorKey === "media" || sectorKey === "cyber" || !!adminRoleOf(uid, st) || isHighCommand(uid, st) || !!gsRoleOf(uid, st).isGS;
+    return sectorKey === "media" || sectorKey === "cyber" || PSEUDO_SECTORS.includes(sectorKey) || !!adminRoleOf(uid, st) || isHighCommand(uid, st) || !!gsRoleOf(uid, st).isGS;
 }
 
 // إغلاق الاستلام: هنا بس يحسب الحضور والغياب وقتها
@@ -21878,7 +21884,7 @@ function cardFields(p) {
     const key = cardKeyOf(p);
     return {
         key: key,
-        admin: !!(p.cardAdmin && SECTOR_LABELS[key]),
+        admin: !!(p.cardAdmin && SECTOR_LABELS[key] && key !== 'leadership' && key !== 'admin' && key !== 'generalSecurity'),
         revoked: !!p.cardRevoked,
         avatar: p.cardPhotoV ? '/api/card-photo/' + (p.discord || p.discordId) + '?v=' + p.cardPhotoV : null,
         division: (p.sector && SECTOR_LABELS[p.sector]) || p.unit || '-',
@@ -22266,7 +22272,7 @@ async function clearAllLogs() {
 }
 let accView_ = 'approved';
 let ACC_LIST = [];
-const ACC_SECTORS = [['', 'بدون قطاع'], ['patrol', 'الدوريات'], ['roadSecurity', 'أمن الطرق'], ['antiDrugs', 'مكافحة المخدرات'], ['cyber', 'الأمن السيبراني'], ['mp', 'الشرطة العسكرية'], ['media', 'الهيئة الإعلامية والسناب الأمني']];
+const ACC_SECTORS = [['', 'بدون قطاع'], ['patrol', 'الدوريات'], ['roadSecurity', 'أمن الطرق'], ['antiDrugs', 'مكافحة المخدرات'], ['cyber', 'الأمن السيبراني'], ['mp', 'الشرطة العسكرية'], ['media', 'الهيئة الإعلامية والسناب الأمني'], ['leadership', 'القيادة العليا'], ['admin', 'الإدارة'], ['generalSecurity', 'إدارة الأمن العام']];
 function accEsc(t) {
     return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
@@ -28480,7 +28486,7 @@ app.get("/api/gs/overview", gsAuth, async (req, res) => {
             telegrams: { new: tgNew, review: tgReview, forwarded: tgFwd, answered: tgAns },
             decisions: { issued: decIssued, incoming: decIncoming },
             gsLead: { commander: g.commanderName || null, deputy: g.deputyName || null, members: (g.members || []).map(m => m.name) },
-            sectorsAll: Object.keys(CONFIG.SECTORS).filter(k => k !== "media").map(k => ({ key: k, label: CONFIG.SECTORS[k] })),
+            sectorsAll: Object.keys(CONFIG.SECTORS).filter(k => k !== "media" && !PSEUDO_SECTORS.includes(k)).map(k => ({ key: k, label: CONFIG.SECTORS[k] })),
         });
     } catch (e) { console.error("❌ gs overview:", e.message); res.status(500).json({ error: "تعذر تحميل النظرة العامة" }); }
 });
@@ -28526,7 +28532,7 @@ app.post("/api/gs/telegrams/:id/forward", gsAuth, async (req, res) => {
 });
 async function gsResolveRecipients(t) {
     const set = new Set();
-    const nonMedia = Object.keys(CONFIG.SECTORS).filter(k => k !== "media");
+    const nonMedia = Object.keys(CONFIG.SECTORS).filter(k => k !== "media" && !PSEUDO_SECTORS.includes(k));
     const sectors = t.all ? nonMedia : (Array.isArray(t.sectors) ? t.sectors : []).filter(k => nonMedia.includes(k));
     if (sectors.length) (await Account.find({ status: "approved", sector: { $in: sectors } }, { uid: 1 }).lean()).forEach(a => set.add(a.uid));
     if (t.all || t.officers) (await Account.find({ status: "approved", isOfficer: true }, { uid: 1 }).lean()).forEach(a => set.add(a.uid));
